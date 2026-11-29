@@ -1,0 +1,222 @@
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import { z } from 'zod';
+import {
+  ExplainPlanRequestSchema,
+  ExtractConstraintsRequestSchema,
+} from '../shared/schemas/domain';
+import { loadServerConfig, type ServerConfig } from './config/env';
+import {
+  createRateLimiter,
+  logStructured,
+  securityHeadersMiddleware,
+} from './middleware/security';
+import { OpenMeteoAdapter, UpstreamApiError } from './adapters/openMeteo';
+import { HybridSyncMindProvider, type SyncMindProvider } from './adapters/aiProvider';
+
+export interface ApiAppDependencies {
+  config?: ServerConfig;
+  openMeteo?: OpenMeteoAdapter;
+  syncMind?: SyncMindProvider;
+  disableRateLimiting?: boolean;
+}
+
+const GeocodeQuerySchema = z.object({
+  q: z.string().trim().min(2).max(80),
+});
+
+const ForecastQuerySchema = z.object({
+  lat: z.coerce.number().min(-90).max(90),
+  lon: z.coerce.number().min(-180).max(180),
+  name: z.string().trim().min(1).max(120).default('Selected Location'),
+  admin1: z.string().trim().max(120).optional(),
+  country: z.string().trim().min(1).max(80).default('India'),
+  timezone: z.string().trim().min(1).max(80).default('Asia/Kolkata'),
+});
+
+export function createApiApp(deps: ApiAppDependencies = {}): Express {
+  const config = deps.config ?? loadServerConfig();
+  const openMeteo =
+    deps.openMeteo ??
+    new OpenMeteoAdapter({
+      timeoutMs: config.upstreamTimeoutMs,
+      airQualityTtlMs: config.airQualityCacheTtlMs,
+      geocodeTtlMs: config.geocodeCacheTtlMs,
+    });
+  const syncMind =
+    deps.syncMind ??
+    new HybridSyncMindProvider({
+      apiKey: config.geminiApiKey,
+      model: config.geminiModel,
+      timeoutMs: config.aiTimeoutMs,
+    });
+
+  const app = express();
+  app.disable('x-powered-by');
+  if (config.wildcardOriginRejected) {
+    logStructured('warn', 'cors_wildcard_rejected', {
+      message: 'Wildcard origin in ALLOWED_ORIGIN was ignored; specify explicit origins only.',
+    });
+  }
+  app.use(securityHeadersMiddleware(config.allowedOrigins));
+  app.use(express.json({ limit: '64kb' }));
+
+  // Lightweight privacy-preserving request timing middleware
+  app.use('/api', (req, res, next) => {
+    const started = Date.now();
+    res.on('finish', () => {
+      logStructured('info', 'api_request', {
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        durationMs: Date.now() - started,
+      });
+    });
+    next();
+  });
+
+  const airQualityLimiter = deps.disableRateLimiting
+    ? (_req: Request, _res: Response, next: NextFunction) => next()
+    : createRateLimiter({ windowMs: 60_000, maxRequests: 45, bucketName: 'air_quality' });
+
+  const syncMindLimiter = deps.disableRateLimiting
+    ? (_req: Request, _res: Response, next: NextFunction) => next()
+    : createRateLimiter({ windowMs: 60_000, maxRequests: 12, bucketName: 'syncmind' });
+
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({
+      status: 'ok',
+      service: 'smogsync-ai',
+      version: '1.0.0',
+      timestamp: new Date().toISOString(),
+      aiConfigured: Boolean(config.geminiApiKey),
+      aiMode: config.geminiApiKey ? 'gemini_with_fallback' : 'deterministic_fallback',
+      aiModel: config.geminiModel,
+      corsMode: config.allowedOrigins.length > 0 ? 'explicit_allowlist' : 'same_origin_default',
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
+  app.get('/api/air-quality/geocode', airQualityLimiter, async (req, res, next) => {
+    try {
+      const parsed = GeocodeQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please enter at least 2 characters for city search.',
+          code: 'INVALID_QUERY',
+        });
+        return;
+      }
+
+      const result = await openMeteo.searchCities(parsed.data.q);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/air-quality/forecast', airQualityLimiter, async (req, res, next) => {
+    try {
+      const parsed = ForecastQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid latitude, longitude, or timezone parameters.',
+          code: 'INVALID_COORDINATES',
+        });
+        return;
+      }
+
+      const snapshot = await openMeteo.fetchAirQuality({
+        id: `loc-${parsed.data.lat.toFixed(3)}-${parsed.data.lon.toFixed(3)}`,
+        name: parsed.data.name,
+        admin1: parsed.data.admin1,
+        country: parsed.data.country,
+        latitude: parsed.data.lat,
+        longitude: parsed.data.lon,
+        timezone: parsed.data.timezone,
+      });
+
+      res.status(200).json(snapshot);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/syncmind/extract', syncMindLimiter, async (req, res, next) => {
+    try {
+      const parsed = ExtractConstraintsRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Household note must be between 5 and 1200 characters.',
+          code: 'INVALID_PAYLOAD',
+        });
+        return;
+      }
+
+      const result = await syncMind.extractConstraints(
+        parsed.data.text,
+        parsed.data.currentCity,
+      );
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/syncmind/explain', syncMindLimiter, async (req, res, next) => {
+    try {
+      const parsed = ExplainPlanRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid plan explanation payload.',
+          code: 'INVALID_PAYLOAD',
+        });
+        return;
+      }
+
+      const result = await syncMind.explainPlan(parsed.data);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Unknown API routes return JSON 404 rather than HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.', code: 'NOT_FOUND' });
+  });
+
+  // Sanitized error handler (never leaks stack traces or credentials)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof UpstreamApiError) {
+      logStructured('warn', 'upstream_error', {
+        path: req.path,
+        code: err.code,
+        status: err.statusCode,
+      });
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+      res.status(413).json({
+        error: 'Request payload exceeds the 64 KB safety limit.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+
+    logStructured('error', 'unhandled_api_error', {
+      path: req.path,
+      name: err instanceof Error ? err.name : 'UnknownError',
+    });
+    res.status(500).json({
+      error: 'An unexpected server error occurred. Core local planning remains available.',
+      code: 'INTERNAL_ERROR',
+    });
+  });
+
+  return app;
+}

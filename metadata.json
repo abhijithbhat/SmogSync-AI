@@ -1,0 +1,10 @@
+{
+  "name": "SmogSync AI",
+  "description": "Collective Clean-Air Orchestration Engine helping urban families and residential communities reduce smog exposure and avoidable routine emissions with constraint-aware, fairness-checked planning.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

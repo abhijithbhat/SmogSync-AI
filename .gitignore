@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Production build outputs
+dist/
+build/
+.vercel/
+
+# Test & coverage artifacts
+coverage/
+test-results/
+playwright-report/
+.playwright-cli/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Logs & temp files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
