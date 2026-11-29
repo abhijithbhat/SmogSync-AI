@@ -12,22 +12,15 @@ function forecastRetrievalLabel(value: string, timeZone: string): string {
   return Number.isFinite(timestamp) ? new Date(timestamp).toLocaleString(undefined, { timeZone, timeZoneName: 'short' }) : 'Not available';
 }
 
-const geolocationFailures: Record<number, string> = {
-  1: 'Location permission was denied. Allow location in your browser settings and retry, or search for a city.',
-  2: 'Your device could not determine your location. Check your device’s location services or search for a city.',
-  3: 'Getting your location timed out. Try again or search for a city.',
-};
-
 export const DashboardView: React.FC = () => {
   const {
     workspace,
     t,
     activeHousehold,
     airQuality,
-    airQualityLoading,
-    airQualityUpdate,
+    forecastRequest,
+    cancelForecastRequest,
     environment,
-    airQualityError,
     lowerPollutionWindows,
     activeRoutineTraces,
     effectivePlan,
@@ -44,20 +37,8 @@ export const DashboardView: React.FC = () => {
   const [cityResults, setCityResults] = useState<GeoLocation[]>([]);
   const [searchingCities, setSearchingCities] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [geoConsentStatus, setGeoConsentStatus] = useState<string | null>(null);
-  const [geoPending, setGeoPending] = useState(false);
-  const [geoError, setGeoError] = useState<string | null>(null);
-  const geoRequestRef = useRef(0);
+  const cityInputRef = useRef<HTMLInputElement>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => () => { geoRequestRef.current++; }, []);
-
-  const clearGeolocation = () => {
-    geoRequestRef.current++;
-    setGeoPending(false);
-    setGeoConsentStatus(null);
-    setGeoError(null);
-  };
 
   // Debounced city search with stale-request cancellation
   useEffect(() => {
@@ -97,39 +78,6 @@ export const DashboardView: React.FC = () => {
     };
   }, [cityQuery]);
 
-  const handleRequestBrowserLocation = () => {
-    clearGeolocation();
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGeoError('Browser location is unavailable here. Search for a city instead.');
-      return;
-    }
-    const request = geoRequestRef.current;
-    setGeoPending(true);
-    setGeoConsentStatus('Requesting one-time approximate coordinates from your browser...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (request !== geoRequestRef.current) return;
-        setGeoPending(false);
-        setGeoConsentStatus('Approximate location found.');
-        void selectLiveLocation({
-          id: `geo-${pos.coords.latitude.toFixed(2)}-${pos.coords.longitude.toFixed(2)}`,
-          name: `My Approximate Location (${pos.coords.latitude.toFixed(2)}°, ${pos.coords.longitude.toFixed(2)}°)`,
-          country: 'Local Browser Coordinates',
-          latitude: Math.round(pos.coords.latitude * 100) / 100,
-          longitude: Math.round(pos.coords.longitude * 100) / 100,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata',
-        });
-      },
-      (error) => {
-        if (request !== geoRequestRef.current) return;
-        setGeoPending(false);
-        setGeoConsentStatus(null);
-        setGeoError(geolocationFailures[error.code] ?? 'Could not get your location. Search for a city instead.');
-      },
-      { enableHighAccuracy: false, timeout: 8_000, maximumAge: 600_000 },
-    );
-  };
-
   const currentReading = environment.current;
   const usAqiMeta = classifyUsAqi(currentReading?.usAqi ?? null);
 
@@ -139,7 +87,14 @@ export const DashboardView: React.FC = () => {
   const eligibleProposals = communityProposals.filter((p) => p.scope === 'community' && p.status === 'accepted_eligible' && p.localConfirmation !== 'declined');
   const rejectedProposals = communityProposals.filter((p) => p.status !== 'accepted_eligible');
 
-  const dataStateLabel = airQualityLoading ? 'Loading forecast' : t.states[airQuality.dataState];
+  const loadingForecast = forecastRequest.status === 'loading';
+  const locatingDevice = forecastRequest.status === 'locating';
+  const locationFailed = forecastRequest.status === 'location-error';
+  const dataStateLabel = loadingForecast ? 'Loading forecast' : t.states[airQuality.dataState];
+  const statusMessage = locatingDevice || loadingForecast || (forecastRequest.status === 'updated' && !environment.stale)
+    ? forecastRequest.message : '';
+  const errorMessage = locationFailed || forecastRequest.status === 'forecast-error' ? forecastRequest.message : '';
+  const displayedForecast = { live: 'forecast', cached: 'cached forecast', demo: 'demo', unavailable: '' }[airQuality.dataState];
 
   return (
     <div className="space-y-8">
@@ -160,7 +115,9 @@ export const DashboardView: React.FC = () => {
               {airQuality.location.name}
               {airQuality.location.admin1 ? `, ${airQuality.location.admin1}` : ''}
             </h2>
-            <p className="mt-1.5 text-sm text-[#52625F] leading-relaxed">{airQuality.notice}</p>
+            {(!loadingForecast || airQuality.dataState !== 'unavailable') && (
+              <p className="mt-1.5 text-sm text-[#52625F] leading-relaxed">{airQuality.notice}</p>
+            )}
           </div>
 
           {/* City search & live fetch controls */}
@@ -175,9 +132,13 @@ export const DashboardView: React.FC = () => {
               />
               <input
                 id="airpulse-city-search"
+                ref={cityInputRef}
                 type="search"
                 value={cityQuery}
-                onChange={(e) => setCityQuery(e.target.value)}
+                onChange={(event) => {
+                  if (locatingDevice || locationFailed) cancelForecastRequest();
+                  setCityQuery(event.target.value);
+                }}
                 placeholder="e.g. New Delhi, Mumbai, Gurugram, Lucknow"
                 className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-[#172B28] placeholder:text-slate-400"
               />
@@ -203,7 +164,6 @@ export const DashboardView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        clearGeolocation();
                         setCityQuery('');
                         setCityResults([]);
                         void selectLiveLocation(loc);
@@ -226,23 +186,20 @@ export const DashboardView: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
-                disabled={airQualityLoading || airQuality.location.id === 'unselected'}
-                onClick={() => {
-                  clearGeolocation();
-                  void selectLiveLocation(airQuality.location);
-                }}
+                disabled={loadingForecast || airQuality.location.id === 'unselected'}
+                onClick={() => void selectLiveLocation(airQuality.location)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#103B36] text-white rounded-lg hover:bg-[#0A2623] disabled:opacity-60 transition-colors whitespace-nowrap"
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${airQualityLoading ? 'animate-spin' : ''}`}
+                  className={`w-3.5 h-3.5 ${loadingForecast ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                {airQualityLoading ? 'Loading Live...' : t.actions.fetchLive}
+                {loadingForecast ? 'Loading Live...' : t.actions.fetchLive}
               </button>
               <button
                 type="button"
-                disabled={geoPending}
-                onClick={handleRequestBrowserLocation}
+                disabled={locatingDevice}
+                onClick={() => void selectLiveLocation('device')}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 bg-white text-[#172B28] rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap"
               >
                 <Compass className="w-3.5 h-3.5" aria-hidden="true" />
@@ -251,10 +208,7 @@ export const DashboardView: React.FC = () => {
               {airQuality.dataState !== 'demo' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    clearGeolocation();
-                    useSyntheticForecast();
-                  }}
+                  onClick={useSyntheticForecast}
                   className="px-3 py-1.5 text-xs font-medium text-[#0F766E] hover:underline whitespace-nowrap"
                 >
                   Use Demo Fixture
@@ -262,21 +216,24 @@ export const DashboardView: React.FC = () => {
               )}
             </div>
             <p className="text-xs text-[#52625F]">Use approximate browser coordinates or search for a city. Forecast times follow the selected location.</p>
-            <p className="text-xs text-[#52625F]" role="status">
-              {airQualityLoading ? `${geoConsentStatus ? `${geoConsentStatus} ` : ''}Loading AirPulse forecast…`
-                : geoPending ? geoConsentStatus
-                : !environment.stale && airQualityUpdate === 'live' ? 'AirPulse live forecast updated.'
-                : !environment.stale && airQualityUpdate === 'cached' ? 'AirPulse loaded a recent cached forecast.' : null}
-            </p>
-            {geoError && (
-              <p className="text-xs text-red-800" role="alert">{geoError}</p>
-            )}
-            {(airQualityError || airQualityUpdate === 'stale') && (
+            <p className="text-xs text-[#52625F]" role="status">{statusMessage}</p>
+            {errorMessage && (
               <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2" role="alert">
-                {airQualityError
-                  ? `${geoConsentStatus ? 'Approximate location found, but the forecast could not load. ' : ''}${airQualityError}`
-                  : 'Open-Meteo did not provide a fresh forecast. Showing stale cached data. Try again shortly.'}
+                {errorMessage}
+                {locationFailed && displayedForecast && ` Still showing the ${displayedForecast} for ${airQuality.location.name}.`}
               </p>
+            )}
+            {(locatingDevice || locationFailed) && (
+              <button
+                type="button"
+                className="text-xs font-medium text-[#0F766E] underline"
+                onClick={() => {
+                  cancelForecastRequest();
+                  cityInputRef.current?.focus();
+                }}
+              >
+                Search by city
+              </button>
             )}
           </div>
         </div>
@@ -403,10 +360,7 @@ export const DashboardView: React.FC = () => {
                   <button
                     key={preset.id}
                     type="button"
-                    onClick={() => {
-                      clearGeolocation();
-                      loadDemoScenario(preset.id);
-                    }}
+                    onClick={() => loadDemoScenario(preset.id)}
                     className={`w-full text-left px-3 py-2 rounded-lg border text-xs transition-colors ${
                       isActive
                         ? 'border-[#0F766E] bg-[#0F766E]/5 text-[#103B36] font-medium'

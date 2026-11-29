@@ -25,6 +25,7 @@ import { buildEffectivePlan, type EffectivePlan } from '../domain/plan/effective
 import { selectIndoorRecommendations } from '../domain/recommendations/indoorShield';
 import { buildImpactLedger } from '../domain/impact/impactLedger';
 import { fetchAirQualityApi } from '../services/api/client';
+import { getApproximateBrowserLocation } from '../services/browserLocation';
 import {
   clearAllLocalWorkspaceData,
   createDefaultWorkspaceState,
@@ -46,6 +47,10 @@ export type AppViewId =
   | 'assistant'
   | 'about';
 
+type ForecastRequest =
+  | { status: 'idle' }
+  | { status: 'locating' | 'loading' | 'updated' | 'location-error' | 'forecast-error'; message: string };
+
 export interface AppContextValue {
   activeView: AppViewId;
   setActiveView: (view: AppViewId) => void;
@@ -55,11 +60,9 @@ export interface AppContextValue {
   activeHousehold: HouseholdProfile;
   setActiveHouseholdId: (id: string) => void;
   airQuality: AirQualitySnapshot;
-  airQualityLoading: boolean;
-  airQualityUpdate: 'live' | 'cached' | 'stale' | null;
+  forecastRequest: ForecastRequest;
   environment: ReturnType<typeof getEnvironmentalContext>;
   workspaceError: string | null;
-  airQualityError: string | null;
   corruptionNotice: string | null;
   dismissCorruptionNotice: () => void;
   lowerPollutionWindows: LowerPollutionWindow[];
@@ -72,7 +75,8 @@ export interface AppContextValue {
   // Actions
   completeOnboarding: (loadDemo?: boolean) => void;
   loadDemoScenario: (scenarioId?: string) => void;
-  selectLiveLocation: (location: GeoLocation) => Promise<void>;
+  selectLiveLocation: (selection: GeoLocation | 'device') => Promise<void>;
+  cancelForecastRequest: () => void;
   useSyntheticForecast: () => void;
   updateHousehold: (updated: HouseholdProfile) => boolean;
   addHousehold: () => boolean;
@@ -166,10 +170,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ...snapshot, dataState: 'cached' as const, isStale: true,
     notice: 'Stored forecast expired. Refresh this location before using it to plan.',
   } : snapshot, [environment.stale, snapshot]);
-  const [airQualityLoading, setAirQualityLoading] = useState(false);
-  const [airQualityUpdate, setAirQualityUpdate] = useState<'live' | 'cached' | 'stale' | null>(null);
-  const [airQualityError, setAirQualityError] = useState<string | null>(null);
+  const [forecastRequest, setForecastRequest] = useState<ForecastRequest>({ status: 'idle' });
   const forecastGate = useMemo(createLatestRequestGate, []);
+
+  const cancelForecastRequest = useCallback(() => {
+    forecastGate.cancel();
+    setForecastRequest({ status: 'idle' });
+  }, [forecastGate]);
+
+  useEffect(() => {
+    if (activeView !== 'dashboard' && (forecastRequest.status === 'locating' || forecastRequest.status === 'location-error')) {
+      cancelForecastRequest();
+    }
+  }, [activeView, forecastRequest.status, cancelForecastRequest]);
 
   const setActiveView = useCallback((view: AppViewId) => {
     setActiveViewState(view);
@@ -232,13 +245,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const switchForecast = useCallback((next: AirQualitySnapshot) => {
-    forecastGate.cancel();
+    cancelForecastRequest();
     setAirQuality(next);
     setNow(Date.now());
-    setAirQualityLoading(false);
-    setAirQualityUpdate(null);
-    setAirQualityError(null);
-  }, [forecastGate]);
+  }, [cancelForecastRequest]);
 
   const loadDemoScenario = useCallback((scenarioId?: string) => {
     const preset = getDemoScenarioById(scenarioId ?? DEMO_SCENARIOS[0].id);
@@ -260,8 +270,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }))) switchForecast(forecastForWorkspace(workspaceRef.current));
   }, [loadDemoScenario, setWorkspace, switchForecast]);
 
-  const selectLiveLocation = useCallback(async (location: GeoLocation) => {
+  const selectLiveLocation = useCallback(async (selection: GeoLocation | 'device') => {
     const request = forecastGate.begin();
+    const fromDevice = selection === 'device';
+    let location: GeoLocation;
+    if (fromDevice) {
+      setForecastRequest({
+        status: 'locating',
+        message: 'Finding your approximate location. Allow access if your browser asks.',
+      });
+      try {
+        location = await getApproximateBrowserLocation();
+      } catch (err) {
+        if (forecastGate.isCurrent(request)) {
+          const message = err instanceof Error ? err.message : 'Your browser could not get your location.';
+          setForecastRequest({ status: 'location-error', message });
+        }
+        return;
+      }
+      if (!forecastGate.isCurrent(request)) return;
+    } else {
+      location = selection;
+    }
     const resolveTimeZone = location.id.startsWith('geo-');
     const fallback = loadCachedAirQualitySnapshot(location);
     setWorkspace((prev) => ({
@@ -269,10 +299,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       households: prev.households.map((household) => ({ ...household, city: location.name.slice(0, 80) })),
       updatedAt: new Date().toISOString(),
     }));
-    setAirQuality(fallback ?? unavailableForecast(location, 'Loading the requested location.'));
-    setAirQualityLoading(true);
-    setAirQualityUpdate(null);
-    setAirQualityError(null);
+    setAirQuality(fallback ?? unavailableForecast(location));
+    setForecastRequest({
+      status: 'loading',
+      message: fromDevice ? 'Approximate location found. Loading AirPulse forecast…' : 'Loading AirPulse forecast…',
+    });
     try {
       const result = await fetchAirQualityApi(location, request.signal, resolveTimeZone);
       if (!forecastGate.isCurrent(request)) return;
@@ -284,15 +315,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       setAirQuality(forecast);
       setNow(Date.now());
-      setAirQualityUpdate(result.isStale ? 'stale' : result.dataState === 'live' ? 'live' : 'cached');
+      if (result.isStale) {
+        setForecastRequest({
+          status: 'forecast-error',
+          message: 'Open-Meteo did not provide a fresh forecast. Showing stale cached data. Try again shortly.',
+        });
+      } else {
+        const message = result.dataState === 'live' ? 'AirPulse live forecast updated.' : 'AirPulse loaded a recent cached forecast.';
+        setForecastRequest({ status: 'updated', message });
+      }
       saveCachedAirQualitySnapshot(forecast);
     } catch (err) {
       if (!forecastGate.isCurrent(request)) return;
       const message = err instanceof Error ? err.message : 'Unable to load the forecast.';
-      setAirQualityError(message);
+      setForecastRequest({
+        status: 'forecast-error',
+        message: fromDevice ? `Approximate location found, but the forecast could not load. ${message}` : message,
+      });
       setAirQuality(fallback ?? unavailableForecast(location));
-    } finally {
-      if (forecastGate.isCurrent(request)) setAirQualityLoading(false);
     }
   }, [forecastGate, setWorkspace]);
 
@@ -471,11 +511,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     activeHousehold,
     setActiveHouseholdId,
     airQuality,
-    airQualityLoading,
-    airQualityUpdate,
+    forecastRequest,
     environment,
     workspaceError,
-    airQualityError,
     corruptionNotice,
     dismissCorruptionNotice: () => setCorruptionNotice(null),
     lowerPollutionWindows,
@@ -488,6 +526,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     completeOnboarding,
     loadDemoScenario,
     selectLiveLocation,
+    cancelForecastRequest,
     useSyntheticForecast,
     updateHousehold,
     addHousehold,

@@ -366,6 +366,87 @@ test('denied, unavailable, and timed-out location requests leave city search ava
   } finally { await context.close(); }
 });
 
+test('a device timeout supersedes the refresh message, keeps the city readings, and offers manual recovery', async () => {
+  const { context, page } = await open({ serviceWorkers: 'block' });
+  try {
+    await page.clock.setFixedTime(new Date('2026-11-29T04:35:00Z'));
+    await page.addInitScript(() => {
+      navigator.geolocation.getCurrentPosition = (_success, fail) => {
+        window.expireDeviceLookup = () => fail({ code: 3 });
+      };
+    });
+    const forecastCities = [];
+    await page.route('**/api/air-quality/forecast?*', (route) => {
+      const forecast = liveForecastForRequest(route.request());
+      forecastCities.push(forecast.location.name);
+      return route.fulfill({ json: forecast });
+    });
+    const pune = { id: 'pune', name: 'Pune', latitude: 18.52, longitude: 73.86, timezone: 'Asia/Kolkata', country: 'India' };
+    await page.route('**/api/air-quality/geocode?*', (route) => route.fulfill({ json: { locations: [pune], cached: false } }));
+
+    await page.goto(base + '/?autostart=1');
+    const controls = page.getByRole('region', { name: 'AirPulse environmental controls' });
+    await controls.getByRole('button', { name: 'Refresh Live AirPulse' }).click();
+    await controls.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    const indicators = page.getByRole('region', { name: 'Key environmental and plan indicators' });
+    const before = await indicators.innerText();
+    await controls.getByRole('button', { name: 'Use My Location' }).click();
+    await controls.getByRole('status').getByText(/Finding your approximate location/).waitFor();
+    await page.evaluate(() => window.expireDeviceLookup());
+    await controls.getByRole('alert').getByText(/location timed out.*Still showing the forecast for New Delhi/).waitFor();
+    assert.equal(await controls.getByRole('status').textContent(), '');
+    assert.equal(await indicators.innerText(), before);
+    await controls.getByText('Live Modelled Forecast', { exact: true }).waitFor();
+    assert.deepEqual(forecastCities, ['New Delhi']);
+
+    await controls.getByRole('button', { name: 'Search by city' }).click();
+    const search = controls.getByRole('searchbox');
+    assert.equal(await search.evaluate((input) => document.activeElement === input), true);
+    await search.fill('Pune');
+    await controls.getByRole('button', { name: /Pune, India/ }).click();
+    await controls.getByRole('heading', { name: 'Pune' }).waitFor();
+    await controls.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    assert.equal(await controls.getByRole('alert').count(), 0);
+    assert.deepEqual(forecastCities, ['New Delhi', 'Pune']);
+  } finally { await context.close(); }
+});
+
+test('a slow device reading can complete after eight seconds and cannot replace a later demo selection', async () => {
+  const { context, page } = await open({ serviceWorkers: 'block' });
+  try {
+    await page.clock.install({ time: new Date('2026-11-29T04:35:00Z') });
+    await page.addInitScript(() => {
+      navigator.geolocation.getCurrentPosition = (success, fail, { timeout }) => {
+        const readingDelay = 12_000;
+        setTimeout(() => {
+          if (timeout < readingDelay) fail({ code: 3 });
+          else success({ coords: { latitude: 28.6139, longitude: 77.2090 } });
+        }, Math.min(readingDelay, timeout));
+      };
+    });
+    let forecasts = 0;
+    await page.route('**/api/air-quality/forecast?*', (route) => {
+      forecasts++;
+      return route.fulfill({ json: liveForecastForRequest(route.request()) });
+    });
+    await page.goto(base + '/?autostart=1');
+    const controls = page.getByRole('region', { name: 'AirPulse environmental controls' });
+    const locate = controls.getByRole('button', { name: 'Use My Location' });
+    await locate.click();
+    await page.getByRole('button', { name: 'Try Demo Scenario', exact: true }).click();
+    await page.clock.fastForward(13_000);
+    await controls.getByText('Synthetic Demo Fixture', { exact: true }).waitFor();
+    assert.equal(forecasts, 0);
+    assert.equal(await controls.getByRole('alert').count(), 0);
+
+    await locate.click();
+    await page.clock.fastForward(13_000);
+    await controls.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    await controls.getByRole('heading', { name: /My Approximate Location/ }).waitFor();
+    assert.equal(forecasts, 1);
+  } finally { await context.close(); }
+});
+
 test('AirPulse requests bypass PWA caches and report offline separately from backend failures', async () => {
   const { context, page } = await open();
   try {
