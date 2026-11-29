@@ -45,7 +45,11 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api(?:\/|\?|$)/],
+          runtimeCaching: [{
+            urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api(?:\/|$)/.test(url.pathname),
+            handler: 'NetworkOnly',
+          }],
           clientsClaim: true,
         },
         devOptions: {

@@ -7,7 +7,7 @@ import { OpenMeteoAdapter } from '../../server/adapters/openMeteo';
 import { HybridSyncMindProvider, type GeminiClientLike } from '../../server/adapters/aiProvider';
 import { loadServerConfig } from '../../server/config/env';
 
-async function startTestServer(app: ReturnType<typeof createApiApp>) {
+async function startTestServer(app: http.RequestListener) {
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -376,19 +376,59 @@ test('Disabled external processing stays disabled and malformed JSON, invalid co
   }
 });
 
-test('Vercel catch-all exports the same key-free JSON API handler', async () => {
-  const { default: handler } = await import('../../api/[...route]');
+test('Vercel rewrites handle nested API paths and preserve Express validation and query values', async () => {
+  const originalFetch = globalThis.fetch;
+  let seenCity: string | null = null;
+  let seenTimeZone: string | null = null;
+  let handler: http.RequestListener;
+  globalThis.fetch = async (input) => {
+    const upstream = new URL(String(input));
+    if (upstream.hostname === 'geocoding-api.open-meteo.com') {
+      seenCity = upstream.searchParams.get('name');
+      return Response.json({ results: [] });
+    }
+    assert.equal(upstream.hostname, 'air-quality-api.open-meteo.com');
+    seenTimeZone = upstream.searchParams.get('timezone');
+    return Response.json(makeMockOpenMeteoResponse());
+  };
+  try {
+    handler = (await import('../../api/index.js')).default;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   const { readFile } = await import('node:fs/promises');
   const config = JSON.parse(await readFile(new URL('../../vercel.json', import.meta.url), 'utf8'));
-  assert.deepEqual(config.rewrites.map(({ source }: { source: string }) => source), [
+  const [apiRewrite, ...spaRewrites] = config.rewrites;
+  assert.deepEqual(apiRewrite, { source: '/api/:__smogsync_path(.*)?', destination: '/api/index?__smogsync_path=:__smogsync_path' });
+  assert.deepEqual(spaRewrites.map(({ source }: { source: string }) => source), [
     '/dashboard', '/household', '/routine', '/community', '/indoor', '/impact', '/assistant', '/about',
   ]);
   const srv = await startTestServer(handler);
   try {
     assert.equal((await (await fetch(srv.baseUrl + '/api/health')).json()).aiMode, 'deterministic_fallback');
-    assert.equal((await (await fetch(srv.baseUrl + '/api/ready')).json()).status, 'ready');
-    const unknown = await fetch(srv.baseUrl + '/api/unknown');
+    assert.equal((await (await fetch(srv.baseUrl + '/api/index?__smogsync_path=ready')).json()).status, 'ready');
+    const geocode = await fetch(srv.baseUrl + '/api/index?__smogsync_path=air-quality/geocode&q=New+Delhi');
+    assert.equal(geocode.status, 200);
+    assert.equal(geocode.headers.get('cache-control'), 'no-store');
+    assert.equal(seenCity, 'New Delhi');
+    const forecast = await fetch(srv.baseUrl + '/api/index?__smogsync_path=air-quality/forecast&lat=28.61&lon=77.21&name=My+Location&timezone=auto');
+    assert.equal(forecast.status, 200);
+    assert.equal(seenTimeZone, 'auto');
+    const body = await forecast.json();
+    assert.equal(body.location.timezone, 'Asia/Kolkata');
+    assert.equal(body.location.name, 'My Location');
+    assert.deepEqual(body.hourly[0], {
+      timestamp: '2026-11-29T00:00', epochMs: Date.parse('2026-11-28T18:30:00Z'),
+      dayOffset: 0, hourOfDay: 0, pm25: 120, pm10: 168, usAqi: 180,
+    });
+    assert.equal((await fetch(srv.baseUrl + '/api/index?__smogsync_path=air-quality/forecast&lat=bad')).status, 400);
+    const extract = await fetch(srv.baseUrl + '/api/index?__smogsync_path=syncmind/extract', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":"My work timing is fixed."}',
+    });
+    assert.equal((await extract.json()).mode, 'deterministic_fallback');
+    const unknown = await fetch(srv.baseUrl + '/api/index?__smogsync_path=unknown/endpoint');
     assert.equal(unknown.status, 404);
+    assert.match(unknown.headers.get('content-type') ?? '', /application\/json/);
     assert.equal((await unknown.json()).code, 'NOT_FOUND');
   } finally { await srv.close(); }
 });

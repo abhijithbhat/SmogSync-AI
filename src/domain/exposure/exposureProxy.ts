@@ -1,4 +1,4 @@
-import type { HourlyForecastPoint } from '../../../shared/schemas/domain';
+import type { HourlyForecastPoint } from '../../../shared/schemas/domain.js';
 
 export interface ExposureCalculationResult {
   valid: boolean;

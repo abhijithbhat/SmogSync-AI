@@ -6,11 +6,11 @@ import {
   type ExplainPlanRequest,
   type ExplainPlanResponse,
   type ExtractedConstraintPatch,
-} from '../../shared/schemas/domain';
-import { INDOOR_RECOMMENDATION_CATALOGUE } from '../../src/data/evidence/indoorCatalogue';
-import { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback';
-export { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback';
-import { logStructured } from '../middleware/security';
+} from '../../shared/schemas/domain.js';
+import { INDOOR_RECOMMENDATION_CATALOGUE } from '../../src/data/evidence/indoorCatalogue.js';
+import { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback.js';
+export { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback.js';
+import { logStructured } from '../middleware/security.js';
 
 export interface ExtractionResult {
   mode: 'gemini' | 'deterministic_fallback';

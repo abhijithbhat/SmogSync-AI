@@ -9,7 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit",
+    "lint": "tsc --noEmit && tsc --project tsconfig.api.json",
     "test": "node --import tsx --test tests/unit/*.test.ts tests/property/*.test.ts tests/integration/*.test.ts",
     "test:unit": "node --import tsx --test tests/unit/*.test.ts",
     "test:property": "node --import tsx --test tests/property/*.test.ts",

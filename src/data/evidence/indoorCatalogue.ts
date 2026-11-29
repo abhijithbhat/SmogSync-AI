@@ -1,4 +1,4 @@
-import type { IndoorRecommendation } from '../../../shared/schemas/domain';
+import type { IndoorRecommendation } from '../../../shared/schemas/domain.js';
 
 export const INDOOR_CATALOGUE_VERSION = '2026.1';
 

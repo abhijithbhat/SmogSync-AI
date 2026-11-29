@@ -1,9 +1,9 @@
 import {
   ExplainPlanResponseSchema, ExtractedConstraintPatchSchema, SYNCMIND_LIMITS,
   type ExplainPlanRequest, type ExplainPlanResponse, type ExtractedConstraintPatch,
-} from './schemas/domain';
-import { INDOOR_RECOMMENDATION_CATALOGUE } from '../src/data/evidence/indoorCatalogue';
-import { formatMinuteOfDay } from '../src/domain/exposure/exposureProxy';
+} from './schemas/domain.js';
+import { INDOOR_RECOMMENDATION_CATALOGUE } from '../src/data/evidence/indoorCatalogue.js';
+import { formatMinuteOfDay } from '../src/domain/exposure/exposureProxy.js';
 
 const VALID_INDOOR_IDS = new Set(INDOOR_RECOMMENDATION_CATALOGUE.map(({ id }) => id));
 

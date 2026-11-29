@@ -258,6 +258,133 @@ test('Delhi time is shown from a Los Angeles browser and a failed different city
   } finally { await context.close(); }
 });
 
+function liveForecastForRequest(request, {
+  dataState = 'live', retrievedAt = '2026-11-29T04:35:00Z', forecastTimestamp = '2026-11-29T00:00',
+} = {}) {
+  const params = new URL(request.url()).searchParams;
+  const start = Date.parse('2026-11-28T18:30:00Z');
+  return {
+    location: { id: 'server-location', name: params.get('name'), country: params.get('country'), latitude: Number(params.get('lat')),
+      longitude: Number(params.get('lon')), timezone: 'Asia/Kolkata' },
+    dataState, source: 'Open-Meteo response fixture', attribution: 'Test fixture',
+    forecastTimestamp, retrievedAt, isStale: false, notice: 'Controlled forecast response',
+    hourly: Array.from({ length: 24 }, (_, hourOfDay) => ({
+      timestamp: `2026-11-29T${String(hourOfDay).padStart(2, '0')}:00`, epochMs: start + hourOfDay * 3_600_000,
+      hourOfDay, dayOffset: 0, pm25: 100 + hourOfDay, pm10: 140, usAqi: 120,
+    })),
+  };
+}
+
+test('AirPulse refresh reports routing and upstream failures, rejects untimestamped and synthetic replies, then recovers', async () => {
+  const { context, page } = await open({ serviceWorkers: 'block' });
+  try {
+    await page.clock.setFixedTime(new Date('2026-11-29T04:35:00Z'));
+    let serve;
+    await page.route('**/api/air-quality/forecast?*', (route) => serve(route));
+    await page.goto(base + '/?autostart=1');
+    const controls = page.getByRole('region', { name: 'AirPulse environmental controls' });
+    const refresh = controls.getByRole('button', { name: 'Refresh Live AirPulse' });
+    await controls.getByText('Synthetic Demo Fixture', { exact: true }).waitFor();
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    serve = async (route) => {
+      await pending;
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'NOT_FOUND' });
+    };
+    await refresh.click();
+    await controls.getByRole('status').getByText('Loading AirPulse forecast…').waitFor();
+    release();
+    await controls.getByRole('alert').getByText(/route is unavailable/).waitFor();
+    await controls.getByText('Retrieved: Not available').waitFor();
+    await controls.getByText('Forecast Unavailable', { exact: true }).waitFor();
+    assert.equal(await page.getByText('Invalid Date', { exact: false }).count(), 0);
+
+    serve = (route) => route.fulfill({ status: 502, json: { code: 'UPSTREAM_HTTP', error: 'Provider returned HTTP 503.' } });
+    await refresh.click();
+    await controls.getByRole('alert').getByText(/Open-Meteo could not supply data/).waitFor();
+
+    for (const body of [{ retrievedAt: '' }, { forecastTimestamp: '2026-02-30T00:00' }, { dataState: 'demo' }]) {
+      serve = (route) => route.fulfill({ json: liveForecastForRequest(route.request(), body) });
+      await refresh.click();
+      await controls.getByRole('alert').getByText(/no timestamped forecast/).waitFor();
+      assert.equal(await controls.getByText('Live Modelled Forecast', { exact: true }).count(), 0);
+    }
+
+    serve = (route) => route.fulfill({ json: liveForecastForRequest(route.request()) });
+    await refresh.click();
+    await controls.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    await controls.getByText('Live Modelled Forecast', { exact: true }).waitFor();
+    assert.equal(await controls.getByText('Retrieved: Not available').count(), 0);
+  } finally { await context.close(); }
+});
+
+test('browser location is requested on click and resolves the coordinates’ time zone after service recovery', async () => {
+  const { context, page } = await open({ timezoneId: 'America/Los_Angeles', serviceWorkers: 'block',
+    permissions: ['geolocation'], geolocation: { latitude: 28.6139, longitude: 77.2090 } });
+  try {
+    await page.clock.setFixedTime(new Date('2026-11-29T04:35:00Z'));
+    const requestedZones = [];
+    await page.route('**/api/air-quality/forecast?*', (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      requestedZones.push(params.get('timezone'));
+      if (requestedZones.length === 1) return route.fulfill({ status: 500, contentType: 'text/plain', body: 'FUNCTION_INVOCATION_FAILED' });
+      return route.fulfill({ json: liveForecastForRequest(route.request()) });
+    });
+    await page.goto(base + '/?autostart=1');
+    const useLocation = page.getByRole('button', { name: 'Use My Location' });
+    await useLocation.waitFor();
+    assert.deepEqual(requestedZones, []);
+    await useLocation.click();
+    await page.getByRole('alert').getByText(/Approximate location found, but the forecast could not load.*backend is unavailable/).waitFor();
+    assert.equal(await page.getByRole('searchbox').isEditable(), true);
+    await page.getByRole('button', { name: 'Refresh Live AirPulse' }).click();
+    await page.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    await page.getByText(/^110(?:\s*µg\/m³)?$/).first().waitFor();
+    const selection = await page.evaluate(() => JSON.parse(localStorage.getItem('smogsync_workspace_v1')).forecastSelection);
+    assert.equal(selection.location.timezone, 'Asia/Kolkata');
+    assert.equal(selection.location.latitude, 28.61);
+    assert.equal(selection.location.longitude, 77.21);
+    assert.deepEqual(requestedZones, ['auto', 'auto']);
+  } finally { await context.close(); }
+});
+
+test('denied, unavailable, and timed-out location requests leave city search available', async () => {
+  const { context, page } = await open({ serviceWorkers: 'block' });
+  try {
+    await page.addInitScript(() => {
+      let requests = 0;
+      navigator.geolocation.getCurrentPosition = (_success, fail) => fail({ code: ++requests });
+    });
+    await page.goto(base + '/?autostart=1');
+    const button = page.getByRole('button', { name: 'Use My Location' });
+    for (const message of [/permission was denied/, /could not determine your location/, /Getting your location timed out/]) {
+      await button.click();
+      await page.getByRole('alert').getByText(message).waitFor();
+      assert.equal(await page.getByRole('searchbox').isEditable(), true);
+    }
+    await page.getByText('Synthetic Demo Fixture', { exact: true }).waitFor();
+  } finally { await context.close(); }
+});
+
+test('AirPulse requests bypass PWA caches and report offline separately from backend failures', async () => {
+  const { context, page } = await open();
+  try {
+    await page.goto(base + '/?autostart=1');
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    const cacheEntries = await page.evaluate(async () => {
+      const response = await fetch('/api/does-not-exist');
+      const urls = await Promise.all((await caches.keys()).map(async (key) => (await (await caches.open(key)).keys()).map(({ url }) => url)));
+      return { status: response.status, apiCached: urls.flat().some((url) => new URL(url).pathname.startsWith('/api/')) };
+    });
+    assert.deepEqual(cacheEntries, { status: 404, apiCached: false });
+    await context.setOffline(true);
+    await page.getByRole('button', { name: 'Refresh Live AirPulse' }).click();
+    await page.getByRole('alert').getByText(/You’re offline/).waitFor();
+    await page.goto(base + '/routine');
+    await page.getByRole('heading', { name: 'RoutineShift Constraint Optimiser' }).waitFor();
+  } finally { await context.close(); }
+});
+
 test('first-time evaluator can confirm, reconcile, export, and reload the synthetic community plan', async () => {
   const { context, page } = await open({ viewport: { width: 1366, height: 900 } });
   try {

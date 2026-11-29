@@ -1,12 +1,12 @@
-import { calendarDayDifference, coordinateKey, locationTime, unambiguousLocalEpoch, validTimeZone } from '../../shared/forecastTime';
+import { calendarDayDifference, coordinateKey, locationTime, unambiguousLocalEpoch, validTimeZone } from '../../shared/forecastTime.js';
 import { z } from 'zod';
 import type {
   AirQualitySnapshot,
   GeoLocation,
   HourlyForecastPoint,
-} from '../../shared/schemas/domain';
-import { BoundedTtlCache } from '../services/cache';
-import { logStructured } from '../middleware/security';
+} from '../../shared/schemas/domain.js';
+import { BoundedTtlCache } from '../services/cache.js';
+import { logStructured } from '../middleware/security.js';
 
 const GEOCODING_BASE = 'https://geocoding-api.open-meteo.com/v1/search';
 const AIR_QUALITY_BASE = 'https://air-quality-api.open-meteo.com/v1/air-quality';
@@ -192,13 +192,18 @@ export class OpenMeteoAdapter {
     }
   }
 
-  async fetchAirQuality(location: GeoLocation): Promise<AirQualitySnapshot> {
-    const cacheKey = `${coordinateKey(location)}:${locationTime(Date.now(), location.timezone).slice(0, 10)}`;
+  async fetchAirQuality(location: GeoLocation, resolveTimeZone = false): Promise<AirQualitySnapshot> {
+    const now = Date.now();
+    const cacheZone = resolveTimeZone ? 'auto' : location.timezone;
+    const cacheKey = `${coordinateKey({ ...location, timezone: cacheZone })}:${locationTime(now, resolveTimeZone ? 'UTC' : cacheZone).slice(0, 10)}`;
+    const withRequestedLocation = (snapshot: AirQualitySnapshot) => ({
+      ...snapshot,
+      location: { ...location, timezone: snapshot.location.timezone },
+    });
     const fresh = this.airQualityCache.getFresh(cacheKey);
-    if (fresh) {
+    if (fresh && (!resolveTimeZone || fresh.value.forecastTimestamp.slice(0, 10) === locationTime(now, fresh.value.location.timezone).slice(0, 10))) {
       return {
-        ...fresh.value,
-        location,
+        ...withRequestedLocation(fresh.value),
         dataState: 'cached',
         isStale: false,
         notice: 'Served from bounded server cache (retrieved within the last 15 minutes). Forecast values are modelled by Open-Meteo / CAMS, not direct local sensors.',
@@ -212,7 +217,7 @@ export class OpenMeteoAdapter {
         url.searchParams.set('latitude', String(location.latitude));
         url.searchParams.set('longitude', String(location.longitude));
         url.searchParams.set('hourly', 'pm2_5,pm10,us_aqi');
-        url.searchParams.set('timezone', location.timezone || 'auto');
+        url.searchParams.set('timezone', cacheZone);
         url.searchParams.set('forecast_days', '2');
         url.searchParams.set('timeformat', 'unixtime');
 
@@ -228,8 +233,8 @@ export class OpenMeteoAdapter {
 
         const { time, pm2_5, pm10, us_aqi } = parsed.data.hourly;
         const nowIso = new Date().toISOString();
-        const resolvedTimezone = location.timezone;
-        if (!validTimeZone(resolvedTimezone) || time.length !== pm2_5.length || time.length !== pm10.length ||
+        const resolvedTimezone = resolveTimeZone ? parsed.data.timezone : location.timezone;
+        if (!resolvedTimezone || !validTimeZone(resolvedTimezone) || time.length !== pm2_5.length || time.length !== pm10.length ||
           (us_aqi && time.length !== us_aqi.length)) {
           throw new UpstreamApiError('MALFORMED_RESPONSE', 'Forecast timestamps and values did not align.');
         }
@@ -275,7 +280,7 @@ export class OpenMeteoAdapter {
         return snapshot;
       });
 
-      return { ...liveSnapshot, location };
+      return withRequestedLocation(liveSnapshot);
     } catch (err) {
       const stale = this.airQualityCache.getStale(cacheKey);
       if (stale) {
@@ -283,8 +288,7 @@ export class OpenMeteoAdapter {
           code: err instanceof UpstreamApiError ? err.code : 'UNKNOWN',
         });
         return {
-          ...stale.value,
-          location,
+          ...withRequestedLocation(stale.value),
           dataState: 'cached',
           isStale: true,
           notice: `Live Open-Meteo fetch unavailable (${err instanceof Error ? err.message : 'upstream error'}). Displaying stale cached forecast retrieved at ${stale.value.retrievedAt} — NOT live data.`,

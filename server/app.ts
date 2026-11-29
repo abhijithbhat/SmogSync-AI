@@ -1,20 +1,20 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import { validTimeZone } from '../shared/forecastTime';
+import { validTimeZone } from '../shared/forecastTime.js';
 import { z } from 'zod';
 import {
   ExplainPlanRequestSchema,
   ExplainPlanResponseSchema,
   ExtractedConstraintPatchSchema,
   ExtractConstraintsRequestSchema,
-} from '../shared/schemas/domain';
-import { loadServerConfig, type ServerConfig } from './config/env';
+} from '../shared/schemas/domain.js';
+import { loadServerConfig, type ServerConfig } from './config/env.js';
 import {
   createRateLimiter,
   logStructured,
   securityHeadersMiddleware,
-} from './middleware/security';
-import { OpenMeteoAdapter, UpstreamApiError } from './adapters/openMeteo';
-import { HybridSyncMindProvider, type SyncMindProvider } from './adapters/aiProvider';
+} from './middleware/security.js';
+import { OpenMeteoAdapter, UpstreamApiError } from './adapters/openMeteo.js';
+import { HybridSyncMindProvider, type SyncMindProvider } from './adapters/aiProvider.js';
 
 export interface ApiAppDependencies {
   config?: ServerConfig;
@@ -35,7 +35,7 @@ const ForecastQuerySchema = z.object({
   name: z.string().trim().min(1).max(120).default('Selected Location'),
   admin1: z.string().trim().max(120).optional(),
   country: z.string().trim().min(1).max(80).default('India'),
-  timezone: z.string().trim().min(1).max(80).refine(validTimeZone).default('Asia/Kolkata'),
+  timezone: z.string().trim().min(1).max(80).refine((zone) => zone === 'auto' || validTimeZone(zone)).default('Asia/Kolkata'),
 });
 
 export function createApiApp(deps: ApiAppDependencies = {}): Express {
@@ -75,6 +75,7 @@ export function createApiApp(deps: ApiAppDependencies = {}): Express {
 
   // Lightweight privacy-preserving request timing middleware
   app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
     const started = Date.now();
     res.on('finish', () => {
       logStructured('info', 'api_request', {
@@ -149,8 +150,8 @@ export function createApiApp(deps: ApiAppDependencies = {}): Express {
         country: parsed.data.country,
         latitude: parsed.data.lat,
         longitude: parsed.data.lon,
-        timezone: parsed.data.timezone,
-      });
+        timezone: parsed.data.timezone === 'auto' ? 'UTC' : parsed.data.timezone,
+      }, parsed.data.timezone === 'auto');
 
       res.status(200).json(snapshot);
     } catch (err) {

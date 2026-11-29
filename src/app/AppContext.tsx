@@ -56,6 +56,7 @@ export interface AppContextValue {
   setActiveHouseholdId: (id: string) => void;
   airQuality: AirQualitySnapshot;
   airQualityLoading: boolean;
+  airQualityUpdate: 'live' | 'cached' | 'stale' | null;
   environment: ReturnType<typeof getEnvironmentalContext>;
   workspaceError: string | null;
   airQualityError: string | null;
@@ -166,6 +167,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notice: 'Stored forecast expired. Refresh this location before using it to plan.',
   } : snapshot, [environment.stale, snapshot]);
   const [airQualityLoading, setAirQualityLoading] = useState(false);
+  const [airQualityUpdate, setAirQualityUpdate] = useState<'live' | 'cached' | 'stale' | null>(null);
   const [airQualityError, setAirQualityError] = useState<string | null>(null);
   const forecastGate = useMemo(createLatestRequestGate, []);
 
@@ -234,6 +236,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAirQuality(next);
     setNow(Date.now());
     setAirQualityLoading(false);
+    setAirQualityUpdate(null);
     setAirQualityError(null);
   }, [forecastGate]);
 
@@ -259,6 +262,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const selectLiveLocation = useCallback(async (location: GeoLocation) => {
     const request = forecastGate.begin();
+    const resolveTimeZone = location.id.startsWith('geo-');
     const fallback = loadCachedAirQualitySnapshot(location);
     setWorkspace((prev) => ({
       ...prev, forecastSelection: { kind: 'live', location },
@@ -267,19 +271,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
     setAirQuality(fallback ?? unavailableForecast(location, 'Loading the requested location.'));
     setAirQualityLoading(true);
+    setAirQualityUpdate(null);
     setAirQualityError(null);
     try {
-      const result = await fetchAirQualityApi(location, request.signal);
+      const result = await fetchAirQualityApi(location, request.signal, resolveTimeZone);
       if (!forecastGate.isCurrent(request)) return;
-      if (coordinateKey(result.location) !== coordinateKey(location)) throw new Error('Forecast location mismatch.');
-      setAirQuality(result);
+      const expected = resolveTimeZone ? { ...location, timezone: result.location.timezone } : location;
+      if (coordinateKey(result.location) !== coordinateKey(expected)) throw new Error('AirPulse returned a forecast for a different location. Retry or select a city.');
+      const forecast = { ...result, location: expected };
+      if (expected.timezone !== location.timezone) {
+        setWorkspace((prev) => ({ ...prev, forecastSelection: { kind: 'live', location: expected } }));
+      }
+      setAirQuality(forecast);
       setNow(Date.now());
-      saveCachedAirQualitySnapshot(result);
+      setAirQualityUpdate(result.isStale ? 'stale' : result.dataState === 'live' ? 'live' : 'cached');
+      saveCachedAirQualitySnapshot(forecast);
     } catch (err) {
       if (!forecastGate.isCurrent(request)) return;
       const message = err instanceof Error ? err.message : 'Unable to load the forecast.';
       setAirQualityError(message);
-      setAirQuality(fallback ?? unavailableForecast(location, message));
+      setAirQuality(fallback ?? unavailableForecast(location));
     } finally {
       if (forecastGate.isCurrent(request)) setAirQualityLoading(false);
     }
@@ -461,6 +472,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveHouseholdId,
     airQuality,
     airQualityLoading,
+    airQualityUpdate,
     environment,
     workspaceError,
     airQualityError,

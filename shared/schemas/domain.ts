@@ -1,4 +1,4 @@
-import { validTimeZone } from '../forecastTime';
+import { validTimeZone } from '../forecastTime.js';
 import { z } from 'zod';
 
 export const MAX_HOUSEHOLDS = 20;
