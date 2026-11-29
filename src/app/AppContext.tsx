@@ -280,7 +280,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         message: 'Finding your approximate location. Allow access if your browser asks.',
       });
       try {
-        location = await getApproximateBrowserLocation();
+        location = await getApproximateBrowserLocation(request.signal);
       } catch (err) {
         if (forecastGate.isCurrent(request)) {
           const message = err instanceof Error ? err.message : 'Your browser could not get your location.';

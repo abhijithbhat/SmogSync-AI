@@ -348,21 +348,70 @@ test('browser location is requested on click and resolves the coordinates’ tim
   } finally { await context.close(); }
 });
 
-test('denied, unavailable, and timed-out location requests leave city search available', async () => {
+test('a transient unavailable device position retries once and uses the resulting forecast', async () => {
+  const { context, page } = await open({ serviceWorkers: 'block',
+    permissions: ['geolocation'], geolocation: { latitude: 12.9716, longitude: 77.5946 } });
+  try {
+    await page.clock.setFixedTime(new Date('2026-11-29T04:35:00Z'));
+    await page.addInitScript(() => {
+      const nativeRead = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
+      window.positionReads = [];
+      navigator.geolocation.getCurrentPosition = (success, fail, options) => {
+        window.positionReads.push(options);
+        if (window.positionReads.length === 1) fail({ code: 2 });
+        else nativeRead(success, fail, options);
+      };
+    });
+    const forecasts = [];
+    await page.route('**/api/air-quality/forecast?*', (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      forecasts.push([query.get('lat'), query.get('lon'), query.get('timezone')]);
+      return route.fulfill({ json: liveForecastForRequest(route.request()) });
+    });
+    await page.goto(base + '/?autostart=1');
+    const locate = page.getByRole('button', { name: 'Use My Location' });
+    await locate.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.positionReads), []);
+    await locate.click();
+    await page.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.positionReads), [
+      { enableHighAccuracy: false, timeout: 30_000, maximumAge: 600_000 },
+      { enableHighAccuracy: false, timeout: 8_000, maximumAge: 0 },
+    ]);
+    assert.deepEqual(forecasts, [['12.97', '77.59', 'auto']]);
+    assert.equal(await page.getByRole('alert').count(), 0);
+  } finally { await context.close(); }
+});
+
+test('denied, persistently unavailable, and timed-out locations preserve manual recovery', async () => {
   const { context, page } = await open({ serviceWorkers: 'block' });
   try {
+    await page.clock.setFixedTime(new Date('2026-11-29T04:35:00Z'));
     await page.addInitScript(() => {
-      let requests = 0;
-      navigator.geolocation.getCurrentPosition = (_success, fail) => fail({ code: ++requests });
+      window.positionReads = 0;
+      navigator.geolocation.getCurrentPosition = (_success, fail) => fail({ code: [1, 2, 2, 3][window.positionReads++] });
+    });
+    const forecastCities = [];
+    await page.route('**/api/air-quality/forecast?*', (route) => {
+      const forecast = liveForecastForRequest(route.request());
+      forecastCities.push(forecast.location.name);
+      return route.fulfill({ json: forecast });
     });
     await page.goto(base + '/?autostart=1');
     const button = page.getByRole('button', { name: 'Use My Location' });
-    for (const message of [/permission was denied/, /could not determine your location/, /Getting your location timed out/]) {
+    for (const [message, count] of [[/permission was denied/, 1], [/could not determine your location after retrying/, 3],
+      [/Getting your location timed out/, 4]]) {
       await button.click();
       await page.getByRole('alert').getByText(message).waitFor();
       assert.equal(await page.getByRole('searchbox').isEditable(), true);
+      assert.equal(await page.evaluate(() => window.positionReads), count);
     }
     await page.getByText('Synthetic Demo Fixture', { exact: true }).waitFor();
+    assert.deepEqual(forecastCities, []);
+    await page.getByRole('button', { name: 'Load live forecast for New Delhi' }).click();
+    await page.getByRole('status').getByText('AirPulse live forecast updated.').waitFor();
+    assert.deepEqual(forecastCities, ['New Delhi']);
+    assert.equal(await page.getByRole('alert').count(), 0);
   } finally { await context.close(); }
 });
 

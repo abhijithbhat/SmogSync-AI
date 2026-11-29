@@ -95,6 +95,8 @@ export const DashboardView: React.FC = () => {
     ? forecastRequest.message : '';
   const errorMessage = locationFailed || forecastRequest.status === 'forecast-error' ? forecastRequest.message : '';
   const displayedForecast = { live: 'forecast', cached: 'cached forecast', demo: 'demo', unavailable: '' }[airQuality.dataState];
+  const refreshLabel = locationFailed && airQuality.dataState === 'demo'
+    ? `Load live forecast for ${airQuality.location.name}` : t.actions.fetchLive;
 
   return (
     <div className="space-y-8">
@@ -194,7 +196,7 @@ export const DashboardView: React.FC = () => {
                   className={`w-3.5 h-3.5 ${loadingForecast ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                {loadingForecast ? 'Loading Live...' : t.actions.fetchLive}
+                {loadingForecast ? 'Loading Live...' : refreshLabel}
               </button>
               <button
                 type="button"
