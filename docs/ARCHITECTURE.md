@@ -2,7 +2,7 @@
 
 ## Effective planning
 
-FamilyTwin validates household and activity records before updating the browser workspace. An activity can declare an existing physical journey using the same household-scoped journey ID, mode and road distance across stops.
+FamilyTwin keeps household preferences, routine drafts, note review and workspace archives in separate components. The activity draft parser validates clock times, overnight windows and journey fields before the workspace accepts an activity. Drafts and previews belong to the selected household. Editing journey details clears prior hand-off verification so it can be reviewed again. An activity can declare an existing physical journey using the same household-scoped journey ID, mode and road distance across stops.
 
 RoutineShift reserves every original interval and each emitted alternative, including travel on both sides. This conservative policy allows an individually accepted shift to coexist with retained items and other potential shifts. A pre-existing conflict stays visible.
 
@@ -14,7 +14,7 @@ A SHA-256 revision represents forecast identity/content, activity constraints, j
 
 ## Runtime and data
 
-Open-Meteo provides geocoding and timestamped forecast values. The adapter checks upstream arrays and requests epoch timestamps. The browser projects civil-day bins for the selected zone, holds an exact location cache and uses independently cancellable requests. Missing bins stay missing. Current conditions resolve by instant even across DST. Date rollover and freshness feed the planning horizon.
+Open-Meteo provides geocoding and timestamped forecast values. The AirPulse location panel owns city-search input and results. The forecast hook owns location acquisition, request cancellation, freshness and time-zone handling. The adapter checks upstream arrays and requests epoch timestamps. The browser projects civil-day bins for the selected zone, holds an exact location cache and uses independently cancellable requests. Missing bins stay missing. Current conditions resolve by instant even across DST. Date rollover and freshness feed the planning horizon.
 
 Snapshot replay uses the saved forecast, methodology, planning clock and revision. Restoring inputs rechecks freshness before permitting a new plan. Vite precaches route chunks so local planning and rule-based SyncMind remain available after service-worker activation.
 

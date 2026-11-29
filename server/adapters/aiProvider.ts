@@ -1,4 +1,3 @@
-import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import {
   ExtractedConstraintPatchSchema,
   ExplainPlanResponseSchema,
@@ -9,8 +8,9 @@ import {
 } from '../../shared/schemas/domain.js';
 import { INDOOR_RECOMMENDATION_CATALOGUE } from '../../src/data/evidence/indoorCatalogue.js';
 import { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback.js';
-export { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback.js';
 import { logStructured } from '../middleware/security.js';
+
+export { explainPlanDeterministically, extractConstraintsDeterministically } from '../../shared/syncMindFallback.js';
 
 export interface ExtractionResult {
   mode: 'gemini' | 'deterministic_fallback';
@@ -26,29 +26,25 @@ export interface SyncMindProvider {
 
 const VALID_INDOOR_IDS = new Set(INDOOR_RECOMMENDATION_CATALOGUE.map((item) => item.id));
 
+// The injected client accepts only the response schema fields used by SyncMind.
+type ResponseSchema = {
+  type: 'OBJECT' | 'STRING' | 'BOOLEAN' | 'INTEGER' | 'NUMBER' | 'ARRAY';
+  nullable?: boolean;
+  properties?: Record<string, ResponseSchema>;
+  required?: string[];
+  enum?: string[];
+  items?: ResponseSchema;
+  maxItems?: string;
+};
+
 export interface GeminiClientLike {
   generateJson(params: {
     model: string;
     systemInstruction: string;
     contents: string;
-    responseSchema: Schema;
+    responseSchema: ResponseSchema;
     signal: AbortSignal;
   }): Promise<string | undefined>;
-}
-
-export function createSdkGeminiClient(apiKey: string): GeminiClientLike {
-  const client = new GoogleGenAI({ apiKey });
-  return {
-    async generateJson({ model, systemInstruction, contents, responseSchema, signal }) {
-      const response = await client.models.generateContent({
-        model, contents, config: {
-          systemInstruction, responseMimeType: 'application/json', responseSchema,
-          abortSignal: signal, maxOutputTokens: 800,
-        },
-      });
-      return response.text;
-    },
-  };
 }
 
 // Only these neutral task words and time tokens may leave the adapter. Unsupported
@@ -68,12 +64,13 @@ export class HybridSyncMindProvider implements SyncMindProvider {
     this.geminiClient = options.geminiClient ?? null;
   }
 
-  private async generate(systemInstruction: string, contents: string, responseSchema: Schema): Promise<unknown> {
-    if (!this.geminiClient || this.inFlight >= 2) throw Error('PROVIDER_UNAVAILABLE');
+  private async generate(systemInstruction: string, contents: string, responseSchema: ResponseSchema): Promise<unknown> {
+    const client = this.geminiClient;
+    if (!client || this.inFlight >= 2) throw Error('PROVIDER_UNAVAILABLE');
     this.inFlight++;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const operation = Promise.resolve().then(() => this.geminiClient!.generateJson({
+    const operation = Promise.resolve().then(() => client.generateJson({
       model: this.model, systemInstruction, contents, responseSchema, signal: controller.signal,
     })).finally(() => { this.inFlight--; });
     try {
@@ -104,20 +101,20 @@ export class HybridSyncMindProvider implements SyncMindProvider {
       const candidate = await this.generate(
         'Extract household schedule constraints from neutral tokens. Leave uncertain fields null. Follow the response schema.',
         JSON.stringify({ tokens, recognisedWindows: extractConstraintsDeterministically(text).activityUpdates.map(({ matchTitleOrCategory, windowStartMinute, windowEndMinute }) => [matchTitleOrCategory, windowStartMinute, windowEndMinute]) }), {
-          type: Type.OBJECT,
+          type: 'OBJECT',
           properties: {
-            budgetCategory: { type: Type.STRING, nullable: true, enum: ['zero_budget', 'low_budget', 'moderate_budget', 'flexible_budget'] },
-            hasHepaPurifier: { type: Type.BOOLEAN, nullable: true },
-            usesIncenseOrDhoop: { type: Type.BOOLEAN, nullable: true },
-            voluntaryParticipation: { type: Type.BOOLEAN, nullable: true },
-            maxAdditionalTimeMinutes: { type: Type.INTEGER, nullable: true },
-            maxAdditionalExposureUgH: { type: Type.NUMBER, nullable: true },
-            activityUpdates: { type: Type.ARRAY, maxItems: String(SYNCMIND_LIMITS.activityUpdates), items: {
-              type: Type.OBJECT, properties: {
-                matchTitleOrCategory: { type: Type.STRING },
-                isFixed: { type: Type.BOOLEAN, nullable: true },
-                windowStartMinute: { type: Type.INTEGER, nullable: true },
-                windowEndMinute: { type: Type.INTEGER, nullable: true },
+            budgetCategory: { type: 'STRING', nullable: true, enum: ['zero_budget', 'low_budget', 'moderate_budget', 'flexible_budget'] },
+            hasHepaPurifier: { type: 'BOOLEAN', nullable: true },
+            usesIncenseOrDhoop: { type: 'BOOLEAN', nullable: true },
+            voluntaryParticipation: { type: 'BOOLEAN', nullable: true },
+            maxAdditionalTimeMinutes: { type: 'INTEGER', nullable: true },
+            maxAdditionalExposureUgH: { type: 'NUMBER', nullable: true },
+            activityUpdates: { type: 'ARRAY', maxItems: String(SYNCMIND_LIMITS.activityUpdates), items: {
+              type: 'OBJECT', properties: {
+                matchTitleOrCategory: { type: 'STRING' },
+                isFixed: { type: 'BOOLEAN', nullable: true },
+                windowStartMinute: { type: 'INTEGER', nullable: true },
+                windowEndMinute: { type: 'INTEGER', nullable: true },
               }, required: ['matchTitleOrCategory'],
             } },
           },
@@ -153,9 +150,9 @@ export class HybridSyncMindProvider implements SyncMindProvider {
       const candidate = await this.generate(
         'Select relevant fact IDs and eligible indoor recommendation IDs for this topic. Return IDs only.',
         JSON.stringify({ intent, facts: FACTS, sourceState: planContext.dataState, approvedIndoorIds: [...approved] }),
-        { type: Type.OBJECT, properties: {
-          facts: { type: Type.ARRAY, items: { type: Type.STRING, enum: [...FACTS] } },
-          referencedIndoorIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+        { type: 'OBJECT', properties: {
+          facts: { type: 'ARRAY', items: { type: 'STRING', enum: [...FACTS] } },
+          referencedIndoorIds: { type: 'ARRAY', items: { type: 'STRING' } },
         }, required: ['facts', 'referencedIndoorIds'] });
       if (!candidate || typeof candidate !== 'object') throw Error('INVALID_PROVIDER_RESPONSE');
       const record = candidate as Record<string, unknown>;

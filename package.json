@@ -17,10 +17,9 @@
     "bench": "node --import tsx tests/benchmark/optimisation.bench.ts",
     "verify:artifacts": "node scripts/verify-release.mjs",
     "test:browser": "node --test tests/browser/*.test.mjs",
-    "coverage": "node --import tsx --experimental-test-coverage --test-coverage-include=src/domain/plan/*.ts --test-coverage-include=src/domain/scheduling/*.ts --test-coverage-include=src/domain/fairness/*.ts --test-coverage-include=src/domain/matching/*.ts --test-coverage-include=src/domain/impact/*.ts --test-coverage-include=src/domain/exposure/*.ts --test tests/unit/*.test.ts tests/property/*.test.ts tests/integration/*.test.ts"
+    "coverage": "node --import tsx --experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=95 --test-coverage-include=src/domain/plan/*.ts --test-coverage-include=src/domain/scheduling/*.ts --test-coverage-include=src/domain/fairness/*.ts --test-coverage-include=src/domain/matching/*.ts --test-coverage-include=src/domain/impact/*.ts --test-coverage-include=src/domain/exposure/*.ts --test tests/unit/*.test.ts tests/property/*.test.ts tests/integration/*.test.ts"
   },
   "dependencies": {
-    "@google/genai": "^3.6.1",
     "@noble/hashes": "2.0.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

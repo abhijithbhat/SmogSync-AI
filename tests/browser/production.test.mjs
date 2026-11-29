@@ -682,3 +682,95 @@ test('Edge has a worker-only fetch and Wasm policy and stays outside the offline
   assert.equal(vercel.headers.find(rule => rule.source === '/edge/worker.js').headers[0].value, policy);
   assert(!(await (await fetch(base + '/sw.js')).text()).includes('edge/runtime'));
 });
+
+test('household drafts and note previews are scoped to the current household and note', async () => {
+  const { context, page } = await open({ viewport: { width: 390, height: 844 } });
+  try {
+    await page.goto(base + '/household?autostart=1');
+    const add = page.getByRole('button', { name: 'Add Routine / Errand' });
+    await add.click();
+    const title = page.getByLabel('Activity Title');
+    await title.fill('Draft for HH-A101');
+    await page.getByRole('button', { name: 'HH-B204', exact: true }).click();
+    assert.equal(await title.count(), 0);
+    await add.click();
+    assert.equal(await title.inputValue(), '');
+    await page.getByRole('button', { name: 'Save Activity to HH-B204', exact: true }).waitFor();
+
+    const notePanel = page.getByRole('region', { name: 'Household note for HH-B204' });
+    const note = notePanel.getByLabel('Describe household routine constraints');
+    assert.equal(await page.getByLabel('Describe household routine constraints').count(), 1);
+    await note.fill('We opt out of community errand sharing.');
+    const extract = notePanel.getByRole('button', { name: 'Extract Structured Constraints', exact: true });
+    await extract.click();
+    const review = page.getByRole('region', { name: 'Review extracted constraints' });
+    await review.getByText('Review changes for HH-B204', { exact: true }).waitFor();
+    assert.equal(await review.getByRole('button', { name: 'Confirm & Apply to HH-B204' }).isEnabled(), false);
+    await note.fill('I have an air purifier.');
+    assert.equal(await review.count(), 0);
+    await checkAxe(page);
+  } finally { await context.close(); }
+});
+
+test('every new journey and revised route needs its own pickup verification', async () => {
+  const { context, page } = await open();
+  try {
+    await page.goto(base + '/household?autostart=1');
+    const openForm = page.getByRole('button', { name: 'Add Routine / Errand' });
+    await openForm.click();
+    await page.getByLabel('Activity Title').fill('Explicit pickup');
+    await page.locator('#new-act-mode').selectOption('petrol_car');
+    await page.locator('#new-act-km').fill('2.35');
+    await page.getByLabel('Venue display name').fill('Verified Market');
+    await page.locator('#new-venue-id').fill('verified-market');
+    await page.getByLabel('Allow this errand to be considered for journey combining').check();
+    const verify = page.getByLabel(/^I checked the pickup or hand-off/);
+    await verify.check();
+    await page.locator('#new-venue-id').fill('other-market');
+    assert.equal(await verify.isChecked(), false);
+    await verify.check();
+    await page.getByRole('button', { name: 'Save Activity to HH-A101' }).click();
+
+    const row = page.getByRole('row').filter({ hasText: 'Explicit pickup' });
+    await row.getByText('Edit journey details', { exact: true }).click();
+    const originalVerification = row.getByLabel('Verified pickup without extra vehicle travel');
+    assert.equal(await originalVerification.isChecked(), true);
+    await row.getByLabel('Round-trip km').fill('3.45');
+    assert.equal(await originalVerification.isChecked(), false);
+    await row.getByRole('button', { name: 'Save journey' }).click();
+    await row.getByText('3.45 km', { exact: true }).waitFor();
+    const activity = await page.evaluate(() => JSON.parse(localStorage.getItem('smogsync_workspace_v1'))
+      .households.find(h => h.id === 'HH-A101').activities.find(a => a.title === 'Explicit pickup'));
+    assert.equal(activity.handoffVerified, false);
+
+    await openForm.click();
+    assert.equal(await page.getByLabel('Allow this errand to be considered for journey combining').isChecked(), false);
+    assert.equal(await verify.count(), 0);
+  } finally { await context.close(); }
+});
+
+test('city search hides obsolete matches while a new query is pending', async () => {
+  const { context, page } = await open({ serviceWorkers: 'block' });
+  try {
+    const delhi = { id: 'delhi', name: 'Delhi', latitude: 28.61, longitude: 77.21, timezone: 'Asia/Kolkata', country: 'India' };
+    const pune = { id: 'pune', name: 'Pune', latitude: 18.52, longitude: 73.86, timezone: 'Asia/Kolkata', country: 'India' };
+    let finishPune;
+    const pausePune = new Promise(resolve => { finishPune = resolve; });
+    await page.route('**/api/air-quality/geocode?*', async (route) => {
+      const query = new URL(route.request().url()).searchParams.get('q');
+      if (query === 'Pune') await pausePune;
+      return route.fulfill({ json: { locations: [query === 'Pune' ? pune : delhi], cached: false } });
+    });
+    await page.goto(base + '/?autostart=1');
+    const controls = page.getByRole('region', { name: 'AirPulse environmental controls' });
+    const search = controls.getByRole('searchbox');
+    const previousMatch = controls.getByRole('button', { name: /^Delhi, India/ });
+    await search.fill('Delhi');
+    await previousMatch.waitFor();
+    await search.fill('Pune');
+    await previousMatch.waitFor({ state: 'hidden', timeout: 1000 });
+    finishPune();
+    await controls.getByRole('button', { name: /^Pune, India/ }).waitFor();
+    assert.equal(await previousMatch.count(), 0);
+  } finally { await context.close(); }
+});
