@@ -1,46 +1,55 @@
 {
-  "name": "react-example",
+  "name": "smogsync-ai",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "NODE_ENV=production tsx server.ts",
+    "dev": "node --import tsx server.ts",
+    "start": "NODE_ENV=production node --import tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/unit/domain.test.ts tests/property/invariants.test.ts tests/integration/api.test.ts",
-    "test:unit": "tsx --test tests/unit/domain.test.ts",
-    "test:property": "tsx --test tests/property/invariants.test.ts",
-    "test:integration": "tsx --test tests/integration/api.test.ts",
-    "bench": "tsx tests/benchmark/optimisation.bench.ts"
+    "test": "node --import tsx --test tests/unit/*.test.ts tests/property/*.test.ts tests/integration/*.test.ts",
+    "test:unit": "node --import tsx --test tests/unit/*.test.ts",
+    "test:property": "node --import tsx --test tests/property/*.test.ts",
+    "test:integration": "node --import tsx --test tests/integration/*.test.ts",
+    "bench": "node --import tsx tests/benchmark/optimisation.bench.ts",
+    "verify:artifacts": "node scripts/verify-release.mjs",
+    "test:browser": "node --test tests/browser/*.test.mjs",
+    "coverage": "node --import tsx --experimental-test-coverage --test-coverage-include=src/domain/plan/*.ts --test-coverage-include=src/domain/scheduling/*.ts --test-coverage-include=src/domain/fairness/*.ts --test-coverage-include=src/domain/matching/*.ts --test-coverage-include=src/domain/impact/*.ts --test-coverage-include=src/domain/exposure/*.ts --test tests/unit/*.test.ts tests/property/*.test.ts tests/integration/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@noble/hashes": "2.0.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
-    "axe-core": "^4.14.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
-    "fast-check": "^4.11.0",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "tsx": "^4.21.0",
     "vite": "^8.3.0",
     "vite-plugin-pwa": "^2.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "axe-core": "^4.14.1",
+    "fast-check": "^4.11.0",
+    "playwright-core": "1.65.1",
     "tailwindcss": "^4.3.3",
-    "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
+  },
+  "packageManager": "bun@1.4.4",
+  "engines": {
+    "node": "22.x"
+  },
+  "overrides": {
+    "glob": "14.0.2"
   }
 }

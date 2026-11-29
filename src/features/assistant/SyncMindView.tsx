@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { Send } from 'lucide-react';
-import type { ExplainPlanResponse } from '../../../shared/schemas/domain';
+import { SYNCMIND_LIMITS, type ExplainPlanResponse } from '../../../shared/schemas/domain';
 import { useAppContext } from '../../app/AppContext';
 import { INDOOR_RECOMMENDATION_CATALOGUE } from '../../data/evidence/indoorCatalogue';
-import { explainPlanApi } from '../../services/api/client';
+import { explainPlanDeterministically } from '../../../shared/syncMindFallback';
 
 const SUGGESTED_PROMPTS = [
   'Why were some community errand proposals rejected by FairAir?',
@@ -16,8 +16,9 @@ export const SyncMindView: React.FC = () => {
   const {
     workspace,
     airQuality,
+    environment,
     activeRoutineTraces,
-    communityProposals,
+    effectivePlan,
     indoorRecommendations,
     impactLedger,
   } = useAppContext();
@@ -28,6 +29,7 @@ export const SyncMindView: React.FC = () => {
   const [response, setResponse] = useState<ExplainPlanResponse | null>(null);
 
   const handleAsk = async (promptText?: string) => {
+    if (loading) return;
     const q = (promptText ?? question).trim();
     if (q.length < 3) {
       setError('Please enter a question (minimum 3 characters).');
@@ -38,36 +40,43 @@ export const SyncMindView: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const currentPoint = airQuality.hourly[8] ?? airQuality.hourly[0] ?? null;
-      const result = await explainPlanApi({
+      const currentPoint = environment.current;
+      const appliedChanges = new Map(effectivePlan.potential.activities.map(({ original, revision }) => [original.id, revision]));
+      const routines = activeRoutineTraces.filter((trace) => trace.status !== 'rescheduled' ||
+        (trace.userDecision !== 'rejected' && !trace.confirmationBlocked && appliedChanges.get(trace.activityId) === trace.revision));
+      const proposals = effectivePlan.proposals.filter((proposal) => proposal.localConfirmation !== 'declined');
+      const approved = [...new Set(indoorRecommendations.map((rec) => rec.id))];
+      const selectedProposals = proposals.slice(0, SYNCMIND_LIMITS.communities);
+      const omittedCount = Math.max(0, routines.length - SYNCMIND_LIMITS.routines) +
+        (proposals.length - selectedProposals.length) + Math.max(0, approved.length - SYNCMIND_LIMITS.approvedIndoorIds) +
+        selectedProposals.reduce((count, proposal) => count +
+          Math.max(0, new Set(proposal.fairness.violations.map(({ code }) => code)).size - SYNCMIND_LIMITS.violationCodes), 0);
+      const result = await Promise.resolve().then(() => explainPlanDeterministically({
         question: q,
         language: workspace.language,
         planContext: {
-          city: airQuality.location.name,
+          city: airQuality.location.name.slice(0, 80),
           dataState: airQuality.dataState,
           currentPm25: currentPoint?.pm25 ?? null,
           currentUsAqi: currentPoint?.usAqi ?? null,
-          routineSummaries: activeRoutineTraces.map((tr) => ({
-            title: tr.title,
-            status: tr.status,
-            baselineStartMinute: tr.baselineStartMinute,
-            proposedStartMinute: tr.proposedStartMinute,
-            exposureDeltaUgH: tr.exposureDeltaUgH,
-            reason: tr.reason.slice(0, 280),
+          routineSummaries: routines.slice(0, SYNCMIND_LIMITS.routines).map((trace) => ({
+            title: trace.title, status: trace.status, baselineStartMinute: trace.baselineStartMinute,
+            proposedStartMinute: trace.proposedStartMinute, exposureDeltaUgH: trace.exposureDeltaUgH,
+            reason: trace.reason.slice(0, 280),
           })),
-          communitySummaries: communityProposals.map((p) => ({
-            destinationLabel: p.destinationLabel,
-            status: p.status,
-            kmSaved: p.kmSaved,
-            tripsAvoided: p.tripsAvoided,
-            violationCodes: p.fairness.violations.map((v) => v.code),
-            rationale: p.rationale.slice(0, 300),
+          communitySummaries: selectedProposals.map((proposal) => ({
+            destinationLabel: proposal.destinationLabel, status: proposal.status,
+            kmSaved: proposal.status === 'accepted_eligible' ? proposal.kmSaved : null,
+            tripsAvoided: proposal.tripsAvoided,
+            violationCodes: [...new Set(proposal.fairness.violations.map(({ code }) => code))].slice(0, SYNCMIND_LIMITS.violationCodes),
+            rationale: proposal.rationale.slice(0, 300),
           })),
-          approvedIndoorIds: indoorRecommendations.map((r) => r.id),
+          approvedIndoorIds: approved.slice(0, SYNCMIND_LIMITS.approvedIndoorIds),
           potentialKmSaved: impactLedger.potential.distanceDifferenceKm,
           confirmedKmSaved: impactLedger.confirmed.distanceDifferenceKm,
+          omittedCount,
         },
-      });
+      }, 'Processed in your browser with deterministic rules.'));
       setResponse(result);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to generate explanation.');
@@ -93,9 +102,7 @@ export const SyncMindView: React.FC = () => {
           </h2>
           <p className="mt-1.5 text-xs text-[#52625F] leading-relaxed">
             Ask why a routine moved, why FairAir rejected a community proposal, or which approved
-            IndoorShield actions fit your budget. SyncMind sends zero personal identifiers to
-            external models and seamlessly switches to deterministic rule-based explanations when
-            Gemini credentials or quotas are unavailable.
+            IndoorShield actions fit your budget. Your browser uses a bounded plan summary and local rules. External AI processing is disabled.
           </p>
         </div>
 
@@ -108,6 +115,7 @@ export const SyncMindView: React.FC = () => {
                 key={prompt}
                 type="button"
                 onClick={() => void handleAsk(prompt)}
+                disabled={loading}
                 className="text-left px-3.5 py-2.5 text-xs border border-slate-200 rounded-lg bg-slate-50/70 hover:bg-slate-100 text-[#172B28] transition-colors"
               >
                 {prompt}
@@ -131,7 +139,7 @@ export const SyncMindView: React.FC = () => {
             <input
               id="syncmind-question"
               type="text"
-              maxLength={600}
+              maxLength={SYNCMIND_LIMITS.question}
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               placeholder="Ask why an errand was consolidated or rejected..."
@@ -148,6 +156,7 @@ export const SyncMindView: React.FC = () => {
           </div>
         </form>
 
+        <p className="sr-only" role="status">{loading ? 'Preparing the plan explanation.' : response ? 'Plan explanation ready.' : ''}</p>
         {error && (
           <p role="alert" className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
             {error}

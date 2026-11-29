@@ -50,7 +50,7 @@ export const CompatibilityGraph: React.FC<CompatibilityGraphProps> = ({
         </p>
       </div>
 
-      <div className="w-full overflow-x-auto">
+      <div tabIndex={0} role="region" aria-label="Compatibility diagram" className="w-full overflow-x-auto">
         <svg
           viewBox={`0 0 ${width} ${height}`}
           className="w-full min-w-[540px] h-auto"
@@ -147,7 +147,7 @@ export const CompatibilityGraph: React.FC<CompatibilityGraphProps> = ({
         <summary className="text-xs font-medium text-[#0F766E] cursor-pointer hover:underline">
           View text-only compatibility matrix ({proposals.length} shared destination groups)
         </summary>
-        <div className="mt-2 overflow-x-auto border border-slate-200 rounded-lg">
+        <div tabIndex={0} role="region" aria-label="Compatibility matrix" className="mt-2 overflow-x-auto border border-slate-200 rounded-lg">
           <table className="w-full text-left text-xs border-collapse">
             <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
               <tr>

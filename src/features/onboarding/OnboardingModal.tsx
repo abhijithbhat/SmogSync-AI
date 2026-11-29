@@ -1,4 +1,5 @@
 import React from 'react';
+import { ModalDialog } from '../../components/ui/ModalDialog';
 import { useAppContext } from '../../app/AppContext';
 
 export const OnboardingModal: React.FC = () => {
@@ -7,13 +8,8 @@ export const OnboardingModal: React.FC = () => {
   if (workspace.onboardingCompleted) return null;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="onboarding-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-    >
-      <div className="w-full max-w-xl bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
+    <ModalDialog labelledBy="onboarding-title" onDismiss={() => completeOnboarding(false)}
+      className="m-auto w-[calc(100%-2rem)] max-w-xl rounded-xl border border-slate-200 bg-white p-6 text-[#172B28] sm:p-8">
         <p className="text-xs font-medium text-[#0F766E]">
           Local-First Urban Air Quality Assistant · No Account Required
         </p>
@@ -52,6 +48,7 @@ export const OnboardingModal: React.FC = () => {
         <div className="mt-6 flex flex-wrap items-center gap-3">
           <button
             type="button"
+            data-dialog-initial-focus
             onClick={() => completeOnboarding(true)}
             className="px-4 py-2.5 text-sm font-medium bg-[#0F766E] text-white rounded-lg hover:bg-[#0D5E58] transition-colors"
           >
@@ -68,7 +65,6 @@ export const OnboardingModal: React.FC = () => {
             Configure My Household First
           </button>
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 };

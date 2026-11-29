@@ -1,25 +1,30 @@
-# Testing & Verification Strategy — SmogSync AI
+# Testing and verification
 
-## 1. Automated Test Suites
+Run from the repository root with the pinned Node and Bun versions.
 
-Run all automated suites with:
-
-```bash
-npm test
-npm run bench
+```sh
+bun install --frozen-lockfile
+bun run lint
+bun run test
+bun run coverage
+bun run bench
+bun run build
+bun run verify:artifacts
+bun audit
 ```
 
-| Suite | File | Scope |
-| :--- | :--- | :--- |
-| **Unit Tests** | `tests/unit/domain.test.ts` | Partial-hour exposure proxy, midnight boundary, null/missing hours, lower-pollution windows, US AQI classification, RoutineShift fixed preservation & conflicts, FairAir consent/time/exposure/capacity/unknown-data violations, CommunitySync accepted & rejected groups without duplicates, IndoorShield zero-budget ranking, ImpactLedger reconciliation & zero denominators, CSV formula injection protection, JSON import validation, workspace migration |
-| **Property-Based Tests** | `tests/property/invariants.test.ts` | `fast-check` proofs across randomized households & forecasts: FairAir compliance, positive km savings, zero duplicate errands, fixed commitment immutability, determinism, null-preservation, non-overridable fairness violations, ImpactLedger reconciliation |
-| **HTTP Integration Tests** | `tests/integration/api.test.ts` | `/api/health`, mocked Open-Meteo success/invalid/timeout/cache reuse, HTTP 400 validation, HTTP 429 rate limiting + `Retry-After`, SyncMind Gemini double success, malformed Gemini fallback, missing-key fallback, and prompt-injection ID filtering |
-| **Optimisation Benchmark** | `tests/benchmark/optimisation.bench.ts` | Reproducible latency measurement on 5-household demo and 20-household / 100-errand upper bound |
+The test suite covers the original unit, property and loopback API tests plus direct independent expectations for effective schedules, aggregate limits, fixed activities, confirmation revisions, mixed-mode trips, carrier exposure, forecast gaps and DST, workspace validation, and bounded local explanations. Provider behavior is tested with doubles. Coverage uses Node's test runner and the explicit critical deterministic module globs in package.json. React components, provider code, storage and deployment wiring are outside this particular denominator.
 
-## 2. Browser End-to-End & Accessibility Verification
+Benchmarks measure the shared planning and ledger path on a demo, the existing distributed fixture, a dense venue, and the maximum number of workspace routines. Report the runtime, machine, mean and p95. Timing is workload-dependent.
 
-End-to-end journeys (onboarding, demo scenario, household editing, routine acceptance, community confirmation, IndoorShield filtering, ImpactLedger inspection, SyncMind explanation, EN/HI toggle, mobile responsive layout, and `axe-core` audit) are executed against the running full-stack server via `playwright-cli`.
+## Browser production checks
 
-## 3. Honest Coverage Reporting
+```sh
+bun run build
+node node_modules/playwright-core/cli.js install chromium
+bun run test:browser
+```
 
-All test counts, benchmark timings, and `axe-core` findings reported in the final release summary reflect actual observed command executions rather than unmeasured targets.
+On a machine with local Chrome, set CHROME_PATH to its executable and omit the browser download. The production harness opens a loopback server on port 43179 by default. Override SMOGSYNC_TEST_PORT if another process owns that port. CI uses Playwright's pinned Chromium on Linux.
+
+Browser cases cover HTTP routing, keyboard focus and dialog handling, sampled axe rules at 390 px, a household confirmation round trip, fallback, offline navigation and location request ordering. Integration tests mock both providers. One normal live forecast can be checked separately after starting the production app. Public host routing and live GenAI are excluded from local verification.

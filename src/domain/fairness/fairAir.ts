@@ -6,7 +6,8 @@ import type {
   HourlyForecastPoint,
   ParticipantBurden,
 } from '../../../shared/schemas/domain';
-import { EMISSION_FACTORS } from '../../data/evidence/emissionFactors';
+import { activityInterval, overlaps, type ScheduleInterval } from '../plan/schedule';
+import { collectVehicleJourneys, consolidationDistance, type VehicleJourney } from '../plan/journeys';
 import { calculateExposureProxy, round2 } from '../exposure/exposureProxy';
 
 /**
@@ -27,10 +28,11 @@ export interface FairAirEvaluationInput {
   householdsById: ReadonlyMap<string, HouseholdProfile>;
   scheduledStartMinute: number;
   hourly: readonly HourlyForecastPoint[];
-}
-
-function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
-  return aStart < bEnd && bStart < aEnd;
+  reserved?: readonly ScheduleInterval[];
+  priorBurden?: { time: number; exposure: number };
+  baselineJourneys?: readonly VehicleJourney[];
+  distance?: ReturnType<typeof consolidationDistance>;
+  scope?: 'community' | 'household';
 }
 
 /**
@@ -47,6 +49,10 @@ export function evaluateFairAir(input: FairAirEvaluationInput): FairAirResult {
     householdsById,
     scheduledStartMinute,
     hourly,
+    scope = 'community',
+    reserved = carrierHousehold.activities.map((activity) => activityInterval(activity)),
+    priorBurden = { time: 0, exposure: 0 },
+    baselineJourneys = collectVehicleJourneys([...householdsById.values()].flatMap((household) => household.activities)),
   } = input;
 
   const violations: FairAirViolation[] = [];
@@ -92,14 +98,14 @@ export function evaluateFairAir(input: FairAirEvaluationInput): FairAirResult {
   }
 
   for (const hh of involvedHouseholds.values()) {
-    if (!hh.communityPrefs.voluntaryParticipation) {
+    if (scope === 'community' && !hh.communityPrefs.voluntaryParticipation) {
       violations.push({
         code: 'CONSENT_REQUIRED',
         householdId: hh.id,
         message: `${hh.anonymousLabel} has not opted into voluntary community errand sharing.`,
       });
     }
-    if (!hh.communityPrefs.adultManagedConfirmed) {
+    if (scope === 'community' && !hh.communityPrefs.adultManagedConfirmed) {
       violations.push({
         code: 'ADULT_CONFIRMATION_REQUIRED',
         householdId: hh.id,
@@ -108,38 +114,12 @@ export function evaluateFairAir(input: FairAirEvaluationInput): FairAirResult {
     }
   }
 
-  // 3. Declared road distance data completeness & genuine positive vehicle distance saving
-  const hasMissingDistance = includedActivities.some(
-    (a) => a.roundTripKm === null || !Number.isFinite(a.roundTripKm),
-  );
-  if (hasMissingDistance) {
-    const missingAct = includedActivities.find((a) => a.roundTripKm === null);
-    violations.push({
-      code: 'INSUFFICIENT_DATA',
-      householdId: missingAct?.householdId ?? carrierHousehold.id,
-      message: `Declared round-trip road distance is missing for "${missingAct?.title ?? 'an included errand'}". SmogSync never invents road distances.`,
-    });
-  } else {
-    const baselineMotorizedKm = round2(
-      includedActivities.reduce((sum, a) => {
-        const isMotorized = EMISSION_FACTORS[a.transportMode].countsAsMotorizedVehicleTrip;
-        return sum + (isMotorized ? (a.roundTripKm ?? 0) : 0);
-      }, 0),
-    );
-    const carrierIsMotorized = EMISSION_FACTORS[carrierActivity.transportMode].countsAsMotorizedVehicleTrip;
-    const proposedMotorizedKm = carrierIsMotorized ? round2(carrierActivity.roundTripKm ?? 0) : 0;
-    const kmSaved = round2(baselineMotorizedKm - proposedMotorizedKm);
-
-    if (kmSaved <= 0) {
-      violations.push({
-        code: 'NO_DISTANCE_SAVING',
-        householdId: carrierHousehold.id,
-        message: `Consolidating these errands yields ${kmSaved} km motorized vehicle distance reduction (must be strictly positive).`,
-        actualValue: kmSaved,
-        limitValue: 0.1,
-        unit: 'km',
-      });
-    }
+  const distance = input.distance ?? consolidationDistance(carrierActivity, includedActivities, baselineJourneys);
+  if (distance.kmSaved === null || includedActivities.some((activity) =>
+    activity.roundTripKm === null && activity.transportMode !== 'walk' && activity.transportMode !== 'cycle' && activity.transportMode !== 'none')) {
+    violations.push({ code: 'INSUFFICIENT_DATA', householdId: carrierHousehold.id, message: 'The declared vehicle journey distances are incomplete or inconsistent.' });
+  } else if (distance.kmSaved <= 0) {
+    violations.push({ code: 'NO_DISTANCE_SAVING', householdId: carrierHousehold.id, message: 'This bundle does not avoid any declared vehicle distance.', actualValue: distance.kmSaved, limitValue: 0, unit: 'km' });
   }
 
   // 4. Carrier burden calculations
@@ -163,46 +143,36 @@ export function evaluateFairAir(input: FairAirEvaluationInput): FairAirResult {
   }
 
   // Additional time limit check
-  if (carrierAdditionalTime > carrierHousehold.communityPrefs.maxAdditionalTimeMinutes) {
+  if (priorBurden.time + carrierAdditionalTime > carrierHousehold.communityPrefs.maxAdditionalTimeMinutes) {
     violations.push({
       code: 'TIME_LIMIT_EXCEEDED',
       householdId: carrierHousehold.id,
-      message: `Additional time burden (${carrierAdditionalTime} min) exceeds ${carrierHousehold.anonymousLabel}'s permitted limit (${carrierHousehold.communityPrefs.maxAdditionalTimeMinutes} min).`,
-      actualValue: carrierAdditionalTime,
+      message: `Additional time burden (${priorBurden.time + carrierAdditionalTime} min today) exceeds ${carrierHousehold.anonymousLabel}'s permitted limit (${carrierHousehold.communityPrefs.maxAdditionalTimeMinutes} min).`,
+      actualValue: priorBurden.time + carrierAdditionalTime,
       limitValue: carrierHousehold.communityPrefs.maxAdditionalTimeMinutes,
       unit: 'min',
     });
   }
 
-  // Fixed commitment & window conflict checks for carrier
   const proposedDuration = carrierActivity.durationMinutes + handlingExtraTime;
-  const proposedEnd = scheduledStartMinute + proposedDuration;
-
-  if (
-    scheduledStartMinute < carrierActivity.windowStartMinute ||
-    proposedEnd > carrierActivity.windowEndMinute
-  ) {
-    violations.push({
-      code: 'FIXED_COMMITMENT_CONFLICT',
-      householdId: carrierHousehold.id,
-      message: `Consolidated trip (${scheduledStartMinute}–${proposedEnd} min) falls outside ${carrierHousehold.anonymousLabel}'s allowed window.`,
-    });
+  const carrierSlot = activityInterval(carrierActivity, scheduledStartMinute, proposedDuration);
+  if (carrierActivity.isFixed || extraErrands.some((activity) => activity.isFixed)) {
+    violations.push({ code: 'FIXED_COMMITMENT_CONFLICT', householdId: carrierHousehold.id, message: 'Fixed commitments cannot be moved, extended, or delegated.' });
   }
-
-  for (const otherAct of carrierHousehold.activities) {
-    if (otherAct.id === carrierActivity.id) continue;
-    if (!otherAct.isFixed) continue;
-    const fixedStart = Math.max(0, otherAct.startMinute - otherAct.travelBufferMinutes);
-    const fixedEnd = otherAct.startMinute + otherAct.durationMinutes + otherAct.travelBufferMinutes;
-    const candStart = Math.max(0, scheduledStartMinute - carrierActivity.travelBufferMinutes);
-    const candEnd = proposedEnd + carrierActivity.travelBufferMinutes;
-    if (intervalsOverlap(candStart, candEnd, fixedStart, fixedEnd)) {
-      violations.push({
-        code: 'FIXED_COMMITMENT_CONFLICT',
-        householdId: carrierHousehold.id,
-        message: `Consolidated errand conflicts with ${carrierHousehold.anonymousLabel}'s fixed commitment "${otherAct.title}".`,
-      });
-    }
+  if (includedActivities.some((activity) =>
+    scheduledStartMinute < activity.windowStartMinute || carrierSlot.end > activity.windowEndMinute)) {
+    violations.push({ code: 'FIXED_COMMITMENT_CONFLICT', householdId: carrierHousehold.id, message: 'The consolidated trip must fit every participating errand window.' });
+  }
+  if (includedActivities.some((activity) =>
+    activity.environment !== 'outdoor' || !activity.errandCompatible ||
+    !activity.destinationId || activity.destinationId !== carrierActivity.destinationId ||
+    !activity.handoffVerified || householdsById.get(activity.householdId)?.city.trim().toLowerCase() !== carrierHousehold.city.trim().toLowerCase() ||
+    (scope === 'household' && activity.householdId !== carrierHousehold.id))) {
+    violations.push({ code: 'HANDOFF_UNVERIFIED', householdId: carrierHousehold.id, message: 'Confirm the shared venue, fulfilment and hand-off with no extra vehicle travel for each errand.' });
+  }
+  const includedIds = new Set(includedActivities.map((activity) => activity.id));
+  if (reserved.some((interval) => !includedIds.has(interval.activityId) && overlaps(carrierSlot, interval))) {
+    violations.push({ code: 'SCHEDULE_CONFLICT', householdId: carrierHousehold.id, message: 'The carrier would overlap a retained activity, routine revision or already reserved journey, including travel buffers.' });
   }
 
   // Additional outdoor exposure proxy check for carrier
@@ -230,16 +200,21 @@ export function evaluateFairAir(input: FairAirEvaluationInput): FairAirResult {
     additionalExposureUgH = round2(
       Math.max(0, proposedCarrierExp.exposureUgH - baselineCarrierExp.exposureUgH),
     );
-    if (additionalExposureUgH > carrierHousehold.communityPrefs.maxAdditionalExposureUgH) {
+    if (round2(priorBurden.exposure + additionalExposureUgH) > carrierHousehold.communityPrefs.maxAdditionalExposureUgH) {
       violations.push({
         code: 'EXPOSURE_LIMIT_EXCEEDED',
         householdId: carrierHousehold.id,
-        message: `Additional outdoor exposure burden (${additionalExposureUgH} µg·h/m³) exceeds ${carrierHousehold.anonymousLabel}'s explicit limit (${carrierHousehold.communityPrefs.maxAdditionalExposureUgH} µg·h/m³).`,
-        actualValue: additionalExposureUgH,
+        message: `Additional outdoor exposure burden (${round2(priorBurden.exposure + additionalExposureUgH)} µg·h/m³ today) exceeds ${carrierHousehold.anonymousLabel}'s explicit limit (${carrierHousehold.communityPrefs.maxAdditionalExposureUgH} µg·h/m³).`,
+        actualValue: round2(priorBurden.exposure + additionalExposureUgH),
         limitValue: carrierHousehold.communityPrefs.maxAdditionalExposureUgH,
         unit: 'µg·h/m³',
       });
     }
+  }
+
+  if ((carrierActivity.transportMode === 'walk' || carrierActivity.transportMode === 'cycle' || carrierActivity.isExertionOutdoor) &&
+    proposedCarrierExp.averagePm25 !== null && proposedCarrierExp.averagePm25 >= 100) {
+    violations.push({ code: 'EXPOSURE_LIMIT_EXCEEDED', householdId: carrierHousehold.id, message: 'Additional outdoor handling is withheld for active travel in severe modelled pollution.' });
   }
 
   const carrierViolations = violations.filter((v) => v.householdId === carrierHousehold.id);
@@ -258,7 +233,7 @@ export function evaluateFairAir(input: FairAirEvaluationInput): FairAirResult {
   // Beneficiaries (households whose trips are avoided -> 0 additional time/exposure burden)
   for (const act of extraErrands) {
     const hh = householdsById.get(act.householdId);
-    if (!hh) continue;
+    if (!hh || hh.id === carrierHousehold.id) continue;
     const hhViolations = violations.filter((v) => v.householdId === hh.id);
     participantBurdens.push({
       householdId: hh.id,

@@ -30,14 +30,20 @@ export const SmartRoutineView: React.FC = () => {
     activeRoutineTraces,
     allRoutineTraces,
     setRoutineDecision,
+    setProposalConfirmation,
+    effectivePlan,
     setActiveView,
   } = useAppContext();
 
   const [scope, setScope] = useState<'active' | 'all'>('active');
   const traces = scope === 'active' ? activeRoutineTraces : allRoutineTraces;
 
-  const rescheduledCount = traces.filter((t) => t.status === 'rescheduled').length;
+  const rescheduledCount = traces.filter((t) => t.status === 'rescheduled' && !t.confirmationBlocked && t.userDecision !== 'rejected').length;
   const fixedCount = traces.filter((t) => t.status === 'kept_fixed').length;
+  const projectedByActivity = new Map(effectivePlan.potential.activities.map((activity) => [activity.original.id, activity]));
+  const householdAlternatives = effectivePlan.proposals.filter((proposal) =>
+    proposal.scope === 'household' && proposal.status === 'accepted_eligible' &&
+      (scope === 'all' || proposal.carrierHouseholdId === activeHousehold.id));
   const missingCount = traces.filter((t) => t.status === 'kept_insufficient_data').length;
 
   return (
@@ -121,7 +127,52 @@ export const SmartRoutineView: React.FC = () => {
         </div>
       </section>
 
+      <section aria-labelledby="household-journeys-title" className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+        <h3 className="font-semibold text-[#103B36]" id="household-journeys-title">Combine a household vehicle errand</h3>
+        <p className="text-sm text-[#52625F]">Add a flexible optional errand and an existing vehicle trip to the same venue. Declare both road distances, verify the hand-off, and set daily time and exposure limits in FamilyTwin.</p>
+        {householdAlternatives.length === 0 && <p className="text-sm">No eligible household combination for this plan.</p>}
+        {householdAlternatives.map((proposal) => {
+          const carrier = effectivePlan.originalActivities.find(({ id }) => id === proposal.carrierActivityId);
+          const confirmed = proposal.localConfirmation === 'confirmed_locally';
+          const declined = proposal.localConfirmation === 'declined';
+          return (
+            <article key={proposal.revision} className="space-y-2 rounded-lg border border-slate-200 p-4 text-sm">
+              <h4 className="font-semibold">{proposal.destinationLabel}</h4>
+              <ul className="list-disc pl-5">
+                {proposal.includedErrands.map((errand) => {
+                  const original = effectivePlan.originalActivities.find(({ id }) => id === errand.activityId);
+                  return <li key={errand.activityId}>{errand.title} · {original ? formatMinuteOfDay(original.startMinute) : 'Time unavailable'} · {errand.originalRoundTripKm ?? 'Unknown'} km</li>;
+                })}
+              </ul>
+              <p>Use {carrier?.title ?? 'the existing trip'} from {formatMinuteOfDay(proposal.scheduledStartMinute)} to {formatMinuteOfDay(proposal.scheduledEndMinute)}. Allow time and capacity for the verified pickup.</p>
+              {declined ? <p>Declined for this plan revision.</p> : (
+                <p>{proposal.tripsAvoided} trip(s) and {proposal.kmSaved} vehicle km estimated avoided.
+                  {proposal.tailpipeCo2SavedKg !== null ? ` Illustrative tailpipe CO₂ avoided: ${proposal.tailpipeCo2SavedKg} kg.` : ''}</p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button type="button" aria-pressed={confirmed} className="rounded-md bg-[#103B36] px-3 py-2 text-white"
+                  onClick={() => setProposalConfirmation(proposal.revision, declined || confirmed ? 'unconfirmed' : 'confirmed_locally')}>
+                  {declined ? 'Reconsider household option' : confirmed ? 'Undo household confirmation' : 'Confirm household alternative'}
+                </button>
+                {!declined && <button type="button" className="rounded-md border border-slate-300 px-3 py-2"
+                  onClick={() => setProposalConfirmation(proposal.revision, 'declined')}>Decline household option</button>}
+              </div>
+            </article>
+          );
+        })}
+      </section>
+      {effectivePlan.staleDecisionCount > 0 && (
+        <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+          {effectivePlan.staleDecisionCount} previous acceptance(s) no longer match the current plan. Review the current changes before confirming again.
+        </p>
+      )}
       {/* Decision Trace Cards */}
+      {(effectivePlan.blocked || effectivePlan.baselineViolations.length > 0) && (
+        <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+          {effectivePlan.blocked ? 'Schedule validation withheld changes. Review the household commitments.' :
+            `${effectivePlan.baselineViolations.length} conflicts already exist in the original schedule. Review the activities and their travel buffers.`}
+        </p>
+      )}
       <section aria-label="Routine optimisation decision traces" className="space-y-4">
         {traces.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
@@ -184,11 +235,11 @@ export const SmartRoutineView: React.FC = () => {
                   </div>
 
                   {/* User acceptance controls for rescheduled activities */}
-                  {isRescheduled && (
+                  {isRescheduled && !trace.confirmationBlocked && (
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setRoutineDecision(trace.activityId, 'accepted')}
+                        onClick={() => setRoutineDecision(trace.revision ?? '', 'accepted')}
                         aria-pressed={trace.userDecision === 'accepted'}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                           trace.userDecision === 'accepted'
@@ -201,7 +252,7 @@ export const SmartRoutineView: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setRoutineDecision(trace.activityId, 'rejected')}
+                        onClick={() => setRoutineDecision(trace.revision ?? '', 'rejected')}
                         aria-pressed={trace.userDecision === 'rejected'}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                           trace.userDecision === 'rejected'
@@ -215,7 +266,7 @@ export const SmartRoutineView: React.FC = () => {
                       {trace.userDecision !== 'pending' && (
                         <button
                           type="button"
-                          onClick={() => setRoutineDecision(trace.activityId, 'pending')}
+                          onClick={() => setRoutineDecision(trace.revision ?? '', 'pending')}
                           aria-label={`Reset decision for ${trace.title}`}
                           className="p-1.5 text-[#52625F] hover:text-[#172B28] rounded"
                         >
@@ -281,6 +332,10 @@ export const SmartRoutineView: React.FC = () => {
                 {/* Explanation & Constraints Checked */}
                 <div className="space-y-2 text-xs">
                   <p className="text-[#172B28] leading-relaxed">{trace.reason}</p>
+                  {isRescheduled && trace.userDecision !== 'rejected' &&
+                    projectedByActivity.get(trace.activityId)?.revision !== trace.revision && (
+                      <p className="mt-2 text-xs text-amber-900">This standalone shift is outside the current effective plan.</p>
+                    )}
                   <p className="text-[#52625F]">
                     Constraints verified: {trace.constraintsChecked.join(' · ')}
                   </p>

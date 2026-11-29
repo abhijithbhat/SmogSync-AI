@@ -12,14 +12,14 @@ const BUDGET_LABELS: Record<BudgetCategory, string> = {
 };
 
 export const IndoorShieldView: React.FC = () => {
-  const { activeHousehold, airQuality } = useAppContext();
+  const { activeHousehold, environment } = useAppContext();
   const [budgetFilter, setBudgetFilter] = useState<BudgetCategory | 'all'>('all');
   const [categoryFilter, setCategoryFilter] = useState<
     EligibleIndoorRecommendation['category'] | 'all'
   >('all');
   const [existingOnly, setExistingOnly] = useState(false);
 
-  const currentPm25 = airQuality.hourly[8]?.pm25 ?? airQuality.hourly[0]?.pm25 ?? null;
+  const currentPm25 = environment.current?.pm25 ?? null;
 
   const recommendations = useMemo(
     () =>
@@ -27,8 +27,9 @@ export const IndoorShieldView: React.FC = () => {
         budget: budgetFilter,
         category: categoryFilter,
         existingResourcesOnly: existingOnly,
+        forecastWindows: environment.windows,
       }),
-    [activeHousehold, currentPm25, budgetFilter, categoryFilter, existingOnly],
+    [activeHousehold, currentPm25, budgetFilter, categoryFilter, existingOnly, environment.windows],
   );
 
   return (

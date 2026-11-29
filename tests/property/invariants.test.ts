@@ -91,6 +91,7 @@ function makeCommunityArb() {
           destinationId: `dest-${s.destIdx}`,
           destinationLabel: `Market ${s.destIdx}`,
           errandCompatible: true,
+          handoffVerified: true,
           loadUnits: s.loadUnits,
           isExertionOutdoor: false,
         };

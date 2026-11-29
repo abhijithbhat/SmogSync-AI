@@ -1,12 +1,7 @@
 import {
   AirQualitySnapshotSchema,
-  ExplainPlanResponseSchema,
-  ExtractedConstraintPatchSchema,
   GeoLocationSchema,
   type AirQualitySnapshot,
-  type ExplainPlanRequest,
-  type ExplainPlanResponse,
-  type ExtractedConstraintPatch,
   type GeoLocation,
 } from '../../../shared/schemas/domain';
 import { z } from 'zod';
@@ -15,20 +10,6 @@ const GeocodeResponseSchema = z.object({
   locations: z.array(GeoLocationSchema),
   cached: z.boolean(),
 });
-
-const ExtractApiResponseSchema = z.object({
-  mode: z.enum(['gemini', 'deterministic_fallback']),
-  modelUsed: z.string().nullable(),
-  extracted: ExtractedConstraintPatchSchema,
-  fallbackReason: z.string().nullable(),
-});
-
-export interface ExtractApiResponse {
-  mode: 'gemini' | 'deterministic_fallback';
-  modelUsed: string | null;
-  extracted: ExtractedConstraintPatch;
-  fallbackReason: string | null;
-}
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -127,43 +108,6 @@ export async function fetchAirQualityApi(
   const parsed = AirQualitySnapshotSchema.safeParse(raw);
   if (!parsed.success) {
     throw new ApiClientError('Unexpected air quality forecast payload.', 502, 'INVALID_SCHEMA');
-  }
-  return parsed.data;
-}
-
-export async function extractConstraintsApi(
-  text: string,
-  currentCity?: string,
-): Promise<ExtractApiResponse> {
-  const raw = await fetchJsonWithTimeout(
-    '/api/syncmind/extract',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, currentCity }),
-    },
-    15_000,
-  );
-  const parsed = ExtractApiResponseSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new ApiClientError('Unexpected SyncMind extraction payload.', 502, 'INVALID_SCHEMA');
-  }
-  return parsed.data;
-}
-
-export async function explainPlanApi(request: ExplainPlanRequest): Promise<ExplainPlanResponse> {
-  const raw = await fetchJsonWithTimeout(
-    '/api/syncmind/explain',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    },
-    15_000,
-  );
-  const parsed = ExplainPlanResponseSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new ApiClientError('Unexpected SyncMind explanation payload.', 502, 'INVALID_SCHEMA');
   }
   return parsed.data;
 }

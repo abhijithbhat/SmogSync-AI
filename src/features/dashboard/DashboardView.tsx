@@ -14,9 +14,11 @@ export const DashboardView: React.FC = () => {
     activeHousehold,
     airQuality,
     airQualityLoading,
+    environment,
     airQualityError,
     lowerPollutionWindows,
     activeRoutineTraces,
+    effectivePlan,
     communityProposals,
     indoorRecommendations,
     impactLedger,
@@ -35,10 +37,12 @@ export const DashboardView: React.FC = () => {
 
   // Debounced city search with stale-request cancellation
   useEffect(() => {
+    searchAbortRef.current?.abort();
     const trimmed = cityQuery.trim();
     if (trimmed.length < 2) {
       setCityResults([]);
       setSearchError(null);
+      setSearchingCities(false);
       return;
     }
 
@@ -50,20 +54,22 @@ export const DashboardView: React.FC = () => {
       setSearchError(null);
       try {
         const res = await searchCitiesApi(trimmed, controller.signal);
+        if (controller.signal.aborted) return;
         setCityResults(res.locations);
         if (res.locations.length === 0) {
           setSearchError(`No cities matched "${trimmed}". Try New Delhi, Mumbai, Bengaluru, or Pune.`);
         }
       } catch (err) {
-        if (err instanceof Error && err.message.includes('cancelled')) return;
+        if (controller.signal.aborted) return;
         setSearchError(err instanceof Error ? err.message : 'City search failed.');
       } finally {
-        setSearchingCities(false);
+        if (!controller.signal.aborted) setSearchingCities(false);
       }
     }, 350);
 
     return () => {
       clearTimeout(timer);
+      searchAbortRef.current?.abort();
     };
   }, [cityQuery]);
 
@@ -92,16 +98,13 @@ export const DashboardView: React.FC = () => {
     );
   };
 
-  // Current hour modelled reading (falls back cleanly to hour 8 morning reference in demo fixture)
-  const refIdx =
-    airQuality.dataState === 'demo'
-      ? 8
-      : Math.min(Math.max(0, new Date().getHours()), Math.max(0, airQuality.hourly.length - 1));
-  const currentReading = airQuality.hourly[refIdx] ?? null;
+  const currentReading = environment.current;
   const usAqiMeta = classifyUsAqi(currentReading?.usAqi ?? null);
 
-  const rescheduledCount = activeRoutineTraces.filter((r) => r.status === 'rescheduled').length;
-  const eligibleProposals = communityProposals.filter((p) => p.status === 'accepted_eligible');
+  const currentRevisions = new Set(effectivePlan.potential.activities.map(({ revision }) => revision));
+  const rescheduledCount = activeRoutineTraces.filter((trace) =>
+    trace.status === 'rescheduled' && trace.revision && currentRevisions.has(trace.revision)).length;
+  const eligibleProposals = communityProposals.filter((p) => p.scope === 'community' && p.status === 'accepted_eligible' && p.localConfirmation !== 'declined');
   const rejectedProposals = communityProposals.filter((p) => p.status !== 'accepted_eligible');
 
   const dataStateLabel = t.states[airQuality.dataState];
@@ -190,7 +193,7 @@ export const DashboardView: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
-                disabled={airQualityLoading}
+                disabled={airQualityLoading || airQuality.location.id === 'unselected'}
                 onClick={() => void selectLiveLocation(airQuality.location)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#103B36] text-white rounded-lg hover:bg-[#0A2623] disabled:opacity-60 transition-colors whitespace-nowrap"
               >
@@ -218,6 +221,7 @@ export const DashboardView: React.FC = () => {
                 </button>
               )}
             </div>
+            <p className="text-xs text-[#52625F]">Browser location uses your device’s time zone. Choose a city to use that city’s time zone.</p>
             {geoConsentStatus && (
               <p className="text-xs text-[#52625F]" role="status">
                 {geoConsentStatus}
@@ -298,7 +302,7 @@ export const DashboardView: React.FC = () => {
       <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-6">
           <Pm25ForecastChart
-            hourly={airQuality.hourly}
+            hourly={environment.planning}
             lowerWindows={lowerPollutionWindows}
             locationName={airQuality.location.name}
           />

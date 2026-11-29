@@ -3,6 +3,7 @@ import type {
   EligibleIndoorRecommendation,
   HouseholdProfile,
 } from '../../../shared/schemas/domain';
+import type { LowerPollutionWindow } from '../exposure/exposureProxy';
 import { INDOOR_RECOMMENDATION_CATALOGUE } from '../../data/evidence/indoorCatalogue';
 
 const BUDGET_ORDER: Record<BudgetCategory, number> = {
@@ -15,6 +16,7 @@ const BUDGET_ORDER: Record<BudgetCategory, number> = {
 export interface IndoorShieldFilter {
   budget?: BudgetCategory | 'all';
   existingResourcesOnly?: boolean;
+  forecastWindows?: readonly LowerPollutionWindow[];
   category?: EligibleIndoorRecommendation['category'] | 'all';
 }
 
@@ -29,6 +31,8 @@ export function selectIndoorRecommendations(
   currentOutdoorPm25: number | null,
   filter: IndoorShieldFilter = {},
 ): EligibleIndoorRecommendation[] {
+  // Planning cutoff, not a clinical threshold. Use a window that stays below it in every bin.
+  const ventilationWindow = filter.forecastWindows?.find((window) => window.maxPm25 < 55);
   const highOutdoorPm25 = currentOutdoorPm25 !== null && currentOutdoorPm25 >= 55;
   const householdBudgetRank = BUDGET_ORDER[household.budgetCategory];
   const results: EligibleIndoorRecommendation[] = [];
@@ -69,15 +73,12 @@ export function selectIndoorRecommendations(
           ? 'Uses your existing damp mop to avoid dust resuspension during cleaning.'
           : 'Zero/minimal-cost alternative to dry sweeping during dusty winter haze.';
         break;
-      case 'IAQ-004': // Timed cross-ventilation
-        if (household.equipment.hasCrossVentilation) {
-          score = highOutdoorPm25 ? 92 : 76;
+      case 'IAQ-004':
+        if (household.equipment.hasCrossVentilation && ventilationWindow) {
+          score = 66;
           usesExistingResources = true;
-          matchReason = highOutdoorPm25
-            ? 'Outdoor modelled PM2.5 is elevated — schedule brief ventilation strictly during the lowest forecast window.'
-            : 'Use existing cross-ventilation during lower outdoor PM2.5 hours to flush indoor CO2 and cooking fumes.';
-          tradeoffNote =
-            'Indoor vs. outdoor trade-off: indefinite room sealing traps CO2 and moisture; brief timed airing reduces stagnation while moderating outdoor PM2.5 infiltration.';
+          matchReason = `A modelled window is available at ${ventilationWindow.label} local time (maximum ${ventilationWindow.maxPm25} µg/m³).`;
+          tradeoffNote = 'This is a relative forecast estimate. Follow required ventilation for combustion appliances and consider street-level smoke before opening windows.';
         } else {
           eligible = false;
         }
@@ -108,7 +109,7 @@ export function selectIndoorRecommendations(
         break;
       case 'IAQ-009': // Weatherstripping
         usesExistingResources = false;
-        if (itemBudgetRank <= householdBudgetRank || filter.budget === 'all') {
+        if (itemBudgetRank <= householdBudgetRank) {
           score = highOutdoorPm25 ? 58 : 40;
           matchReason = 'Low-cost envelope buffering for drafty exterior doors (after zero-budget source controls).';
           tradeoffNote = 'Apply only to non-combustion rooms and preserve intentional ventilation.';
@@ -118,7 +119,7 @@ export function selectIndoorRecommendations(
         break;
       case 'IAQ-010': // Purchase HEPA purifier
         usesExistingResources = false;
-        if (!household.equipment.hasHepaPurifier && (itemBudgetRank <= householdBudgetRank || filter.budget === 'all')) {
+        if (!household.equipment.hasHepaPurifier && itemBudgetRank <= householdBudgetRank) {
           score = highOutdoorPm25 && itemBudgetRank <= householdBudgetRank ? 52 : 30;
           matchReason =
             itemBudgetRank <= householdBudgetRank

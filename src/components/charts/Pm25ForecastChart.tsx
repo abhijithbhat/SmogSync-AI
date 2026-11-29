@@ -21,7 +21,13 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
   lowerWindows,
   locationName,
 }) => {
-  const dayHours = hourly.slice(0, 24);
+  const today = hourly.filter((point) => point.dayOffset === 0);
+  const dayHours = today.length ? Array.from({ length: 24 }, (_, hourOfDay) => {
+    const points = today.filter((point) => point.hourOfDay === hourOfDay);
+    return points.length === 1 ? points[0] : {
+      dayOffset: 0, hourOfDay, timestamp: `unavailable-${hourOfDay}`, pm25: null, pm10: null, usAqi: null,
+    };
+  }) : [];
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [showTable, setShowTable] = useState(false);
 
@@ -84,7 +90,16 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
         </button>
       </div>
 
-      {/* Live readout for focused/hovered bar */}
+      <label className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+        Inspect forecast hour
+        <select className="rounded border border-slate-300 bg-white px-2 py-1" value={selectedIndex ?? ''}
+          onChange={(event) => setSelectedIndex(event.target.value === '' ? null : Number(event.target.value))}>
+          <option value="">Select an hour</option>
+          {dayHours.map((point) => <option key={point.timestamp} value={point.hourOfDay}>
+            {String(point.hourOfDay).padStart(2, '0')}:00 {point.pm25 === null ? '· unavailable' : ''}
+          </option>)}
+        </select>
+      </label>
       <div
         aria-live="polite"
         className="mb-3 min-h-[24px] text-xs text-[#52625F] flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
@@ -106,7 +121,7 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
           </>
         ) : (
           <span>
-            Focus or hover any hourly bar to inspect modelled PM2.5, PM10, and US AQI values.
+            Choose an hour to inspect modelled PM2.5, PM10 and US AQI.
             {lowerWindows[0]
               ? ` Lowest modelled 2-hour window: ${lowerWindows[0].label} (mean ${lowerWindows[0].meanPm25} µg/m³ — relatively lower, not guaranteed safe).`
               : ''}
@@ -114,11 +129,11 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
         )}
       </div>
 
-      <div className="w-full overflow-x-auto">
+      <div tabIndex={0} role="region" aria-label="PM2.5 chart" className="w-full overflow-x-auto">
         <svg
           viewBox={`0 0 ${chartWidth} ${chartHeight}`}
           className="w-full min-w-[540px] h-auto"
-          role="group"
+          role="img"
           aria-label={`24-hour modelled outdoor PM2.5 chart for ${locationName}. Peak ${peakVal} micrograms per cubic meter; lowest ${lowVal} micrograms per cubic meter.`}
         >
           <title>24-Hour Modelled Outdoor PM2.5 Chart for {locationName}</title>
@@ -162,13 +177,9 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
               return (
                 <g
                   key={point.timestamp}
-                  tabIndex={0}
-                  role="button"
-                  aria-label={`Hour ${String(point.hourOfDay).padStart(2, '0')}:00 — PM2.5 data missing`}
-                  onFocus={() => setSelectedIndex(idx)}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => setSelectedIndex(idx)}
-                  className="cursor-pointer focus:outline-none"
+                  className="cursor-pointer"
                 >
                   <rect
                     x={x}
@@ -199,13 +210,9 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
             return (
               <g
                 key={point.timestamp}
-                tabIndex={0}
-                role="button"
-                aria-label={`Hour ${String(point.hourOfDay).padStart(2, '0')}:00 — PM2.5 ${point.pm25} micrograms per cubic meter${isLower ? ', relatively lower pollution window' : ''}`}
-                onFocus={() => setSelectedIndex(idx)}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 onClick={() => setSelectedIndex(idx)}
-                className="cursor-pointer focus:outline-none"
+                className="cursor-pointer"
               >
                 {isLower && (
                   <rect
@@ -269,7 +276,7 @@ export const Pm25ForecastChart: React.FC<Pm25ForecastChartProps> = ({
       </div>
 
       {showTable && (
-        <div className="mt-4 overflow-x-auto border border-slate-200 rounded-lg">
+        <div tabIndex={0} role="region" aria-label="Hourly air-quality data" className="mt-4 overflow-x-auto border border-slate-200 rounded-lg">
           <table className="w-full text-left text-xs border-collapse tabular-nums">
             <caption className="sr-only">Hourly modelled air quality values for {locationName}</caption>
             <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">

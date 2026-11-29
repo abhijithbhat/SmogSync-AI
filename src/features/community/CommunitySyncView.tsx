@@ -2,13 +2,16 @@ import React from 'react';
 import { AlertCircle, CheckCircle2, ShieldAlert } from 'lucide-react';
 import { useAppContext } from '../../app/AppContext';
 import { formatMinuteOfDay } from '../../domain/exposure/exposureProxy';
+import { EMISSION_FACTORS } from '../../data/evidence/emissionFactors';
 import { CompatibilityGraph } from '../../components/charts/CompatibilityGraph';
 
 export const CommunitySyncView: React.FC = () => {
-  const { workspace, communityProposals, setProposalConfirmation, setActiveView } =
+  const { workspace, communityProposals: allProposals, effectivePlan, setProposalConfirmation, setActiveView } =
     useAppContext();
 
-  const eligible = communityProposals.filter((p) => p.status === 'accepted_eligible');
+  const communityProposals = allProposals.filter((proposal) => proposal.scope === 'community');
+  const declined = communityProposals.filter((proposal) => proposal.localConfirmation === 'declined');
+  const eligible = communityProposals.filter((p) => p.status === 'accepted_eligible' && p.localConfirmation !== 'declined');
   const rejected = communityProposals.filter((p) => p.status !== 'accepted_eligible');
 
   return (
@@ -31,12 +34,19 @@ export const CommunitySyncView: React.FC = () => {
           </div>
         </div>
         <p className="text-xs text-[#52625F] leading-relaxed">
-          All proposals remain <strong>hypothetical</strong> until participating adult household
-          coordinators confirm agreement locally. SmogSync never facilitates stranger matching,
-          unaccompanied minor transport, or fabricated road distances.
+          Proposals are hypothetical. A local attestation records that the coordinator checked the agreement with participating adults. The app has no remote consent or transport coordination.
         </p>
       </section>
 
+      {effectivePlan.staleDecisionCount > 0 && <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">Some previously accepted plans changed. Verify the current revision before recording a new attestation.</p>}
+      {effectivePlan.matchingTruncated && <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">Matching evaluated the first 100 eligible errands. Additional errands remain in the original schedule.</p>}
+      {declined.length > 0 && (
+        <section aria-label="Declined journey options" className="rounded-lg border border-slate-200 bg-white p-4 space-y-2 text-sm">
+          {declined.map((proposal) => <p key={proposal.revision}>{proposal.destinationLabel} was declined.{' '}
+            <button type="button" onClick={() => setProposalConfirmation(proposal.revision, 'unconfirmed')} className="underline text-[#0F766E]">Reconsider</button>
+          </p>)}
+        </section>
+      )}
       {/* Compatibility Graph Visualization + Accessible Textual Table */}
       <section className="bg-white border border-slate-200 rounded-xl p-6">
         <CompatibilityGraph
@@ -101,7 +111,7 @@ export const CommunitySyncView: React.FC = () => {
                       type="button"
                       onClick={() =>
                         setProposalConfirmation(
-                          prop.id,
+                          prop.revision,
                           isConfirmed ? 'unconfirmed' : 'confirmed_locally',
                         )
                       }
@@ -112,12 +122,12 @@ export const CommunitySyncView: React.FC = () => {
                           : 'bg-white text-[#103B36] border-slate-300 hover:bg-slate-50'
                       }`}
                     >
-                      {isConfirmed ? 'Confirmed Locally' : 'Confirm Agreement Locally'}
+                      {isConfirmed ? 'Confirmed Locally' : 'Record Local Attestation'}
                     </button>
                     <button
                       type="button"
                       onClick={() =>
-                        setProposalConfirmation(prop.id, isDeclined ? 'unconfirmed' : 'declined')
+                        setProposalConfirmation(prop.revision, isDeclined ? 'unconfirmed' : 'declined')
                       }
                       aria-pressed={isDeclined}
                       className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
@@ -181,7 +191,9 @@ export const CommunitySyncView: React.FC = () => {
                           <span className="font-mono text-[#52625F] shrink-0">
                             {err.activityId === prop.carrierActivityId
                               ? 'Carrier Trip'
-                              : `-${err.originalRoundTripKm ?? 0} km`}
+                              : EMISSION_FACTORS[err.originalTransportMode].countsAsMotorizedVehicleTrip
+                                ? `Declared ${err.originalRoundTripKm ?? 'unknown'} km`
+                                : 'No private vehicle trip'}
                           </span>
                         </li>
                       ))}
@@ -192,7 +204,7 @@ export const CommunitySyncView: React.FC = () => {
                     <p className="font-semibold text-[#103B36] mb-2">
                       Per-Participant FairAir Burden Verification
                     </p>
-                    <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                    <div tabIndex={0} role="region" aria-label="Participant burden table" className="overflow-x-auto border border-slate-200 rounded-lg">
                       <table className="w-full text-left border-collapse tabular-nums">
                         <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
                           <tr>

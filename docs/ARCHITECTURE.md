@@ -1,24 +1,21 @@
-# Architecture — SmogSync AI
+# Architecture
 
-## 1. Architectural Pattern: Modular Monolith with Explicit Boundaries
+## Effective planning
 
-SmogSync AI separates deterministic environmental math from generative AI reasoning and UI presentation across six clean layers:
+FamilyTwin validates household and activity records before updating the browser workspace. An activity can declare an existing physical journey using the same household-scoped journey ID, mode and road distance across stops.
 
-1. **Shared Contracts (`shared/schemas/domain.ts`):** Strict Zod schemas and TypeScript interfaces shared between client, domain engines, and Express routes.
-2. **Pure Domain Layer (`src/domain/*`):** Zero React, zero network, zero Gemini imports.
-   - `exposure/exposureProxy.ts` — Partial-hour PM2.5 exposure integration, midnight crossing, US AQI classification, lower-pollution window detection.
-   - `scheduling/routineShift.ts` — Deterministic constraint-aware routine optimiser with decision traces.
-   - `fairness/fairAir.ts` — Independent mandatory hard-constraint validator with machine-readable reason codes.
-   - `matching/communitySync.ts` — Bounded greedy errand consolidation (≤ 20 households, ≤ 100 errands).
-   - `recommendations/indoorShield.ts` — Evidence-backed, source-control-first indoor recommendation ranker.
-   - `impact/impactLedger.ts` — Single-source-of-truth counterfactual calculator separating potential, locally confirmed, and unmeasured actual outcomes.
-   - `export/reportExport.ts` — Formula-injection-safe CSV export and Zod-validated JSON workspace export/import.
-3. **Curated Data & Fixtures (`src/data/`):** Versioned EPA indoor catalogue, documented illustrative India tailpipe CO2 factors, and the Shanti Residential Community Delhi Winter Smog demo + scenario presets.
-4. **Infrastructure & Persistence (`src/storage/`, `src/services/api/`, `src/hooks/`):** Versioned `localStorage` with migrations, corruption recovery, timestamped offline forecast cache, AbortController API client, and PWA install/connectivity hooks.
-5. **Presentation Layer (`src/app/`, `src/components/`, `src/features/`, `src/i18n/`):** Application-level ErrorBoundary, AppContext orchestrator, accessible SVG charts with tabular equivalents, EN/HI localization, and 8 connected views.
-6. **Server & External Adapters (`server/`, `server.ts`, `api/[...route].ts`):** Express API with security headers, bounded LRU/TTL cache, request deduplication, sliding-window rate limiter, allowlisted Open-Meteo adapter, and provider-independent SyncMind adapter (`@google/genai` + deterministic fallback).
+RoutineShift reserves every original interval and each emitted alternative, including travel on both sides. This conservative policy allows an individually accepted shift to coexist with retained items and other potential shifts. A pre-existing conflict stays visible.
 
-## 2. Deployment Portability
+CommunitySync and the household option evaluate same-venue bundles against the retained and reserved intervals. FairAir checks fixed commitments, windows, owner and declared hand-off feasibility, carrying capacity, distance, daily additional time and outdoor exposure. After selection, subsequent destination groups see existing carrier reservations and daily burden. The search is bounded and greedy. It considers candidate starts by exposure and disruption and can use a feasible second choice. It produces at most one active bundle per venue in a run.
 
-- **Standalone Node / AI Studio:** `server.ts` mounts `server/app.ts` alongside Vite middleware in dev (`npm run dev`) and static `dist/` + SPA fallback in production (`npm start`).
-- **Vercel Serverless:** `vercel.json` routes `/api/*` to `api/[...route].ts` (which exports the same `createApiApp()` Express handler) and rewrites client routes to `/index.html`.
+The effective-plan module constructs potential and confirmed projections and validates the entire result independently. Its records include baseline activities, effective intervals, fulfilment by a carrier, participating households, journey identities, exposure coverage, burdens and revisions. If a new schedule or burden violation remains after projection, both projections withhold changes. The ledger reads the projection, so a retained carrier's added outdoor handling and absorbed activity effects are included together.
+
+A SHA-256 revision represents forecast identity/content, activity constraints, journey and participant terms, times and burdens. Legacy ID-only decisions receive no confirmed credit. The browser records an exact local decision. A changed revision needs review. An attestation cannot prove consent from another device.
+
+## Runtime and data
+
+Open-Meteo provides geocoding and timestamped forecast values. The adapter checks upstream arrays and requests epoch timestamps. The browser projects civil-day bins for the selected zone, holds an exact location cache and uses independently cancellable requests. Missing bins stay missing. Current conditions resolve by instant even across DST. Date rollover and freshness feed the planning horizon.
+
+Snapshot replay uses the saved forecast, methodology, planning clock and revision. Restoring inputs rechecks freshness before permitting a new plan. Vite precaches route chunks so local planning and rule-based SyncMind remain available after service-worker activation.
+
+The two Node paths share the Express application. Standalone attaches development middleware or serves a production build. Vercel configuration declares the Vite build and an API function. Public platform routing still requires a hosted smoke test after authorisation.

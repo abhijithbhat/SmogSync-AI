@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppContext, type AppViewId } from '../../app/AppContext';
+import { ModalDialog } from '../ui/ModalDialog';
 import { OfflineConnectivityBanner, PWAInstallButton } from './PWAInstallButton';
 
 interface NavItem {
@@ -243,24 +244,16 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
       {/* Mobile Navigation Drawer */}
       {mobileMenuOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Mobile navigation"
-          className="fixed inset-0 z-50 lg:hidden flex"
-        >
-          <div
-            className="fixed inset-0 bg-black/45"
-            onClick={() => setMobileMenuOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="relative w-72 max-w-[85vw] bg-[#103B36] text-white flex flex-col h-full z-10">
+        <ModalDialog label="Mobile navigation" onDismiss={() => setMobileMenuOpen(false)}
+          className="inset-y-0 left-0 right-auto m-0 h-dvh max-h-none w-72 max-w-[85vw] bg-[#103B36] text-white">
+          <div className="flex h-full flex-col">
             <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
               <span className="text-base font-semibold">{t.brandName}</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"
+                data-dialog-initial-focus
                 className="p-2 text-slate-200 hover:text-white rounded-lg min-w-[44px] min-h-[44px] flex items-center justify-center"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
@@ -329,7 +322,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </div>
             </div>
           </div>
-        </div>
+        </ModalDialog>
       )}
     </div>
   );

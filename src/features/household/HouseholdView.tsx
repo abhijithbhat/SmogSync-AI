@@ -5,7 +5,6 @@ import type {
   ActivityItem,
   BudgetCategory,
   CookingFuel,
-  ExtractedConstraintPatch,
   TransportMode,
 } from '../../../shared/schemas/domain';
 import { useAppContext } from '../../app/AppContext';
@@ -14,7 +13,11 @@ import {
   parseImportedWorkspaceJson,
   serializeWorkspaceJson,
 } from '../../domain/export/reportExport';
-import { extractConstraintsApi } from '../../services/api/client';
+import { canApplyReview, previewConstraintPatch, type ConstraintReview } from '../../domain/household/constraintReview';
+import { replaySavedPlan } from '../../domain/plan/replay';
+import { EMISSION_FACTORS } from '../../data/evidence/emissionFactors';
+import { SYNCMIND_LIMITS, TransportModeSchema } from '../../../shared/schemas/domain';
+import { extractConstraintsDeterministically } from '../../../shared/syncMindFallback';
 
 function minuteToTimeInput(minute: number): string {
   return formatMinuteOfDay(minute);
@@ -31,13 +34,16 @@ function timeInputToMinute(value: string): number {
 export const HouseholdView: React.FC = () => {
   const {
     workspace,
+    workspaceError,
+    addHousehold,
+    deleteHousehold,
     activeHousehold,
     setActiveHouseholdId,
     updateHousehold,
     addHouseholdActivity,
     updateHouseholdActivity,
     deleteHouseholdActivity,
-    applyExtractedConstraintPatch,
+    applyConstraintReview,
     saveCurrentPlanSnapshot,
     loadSavedPlanSnapshot,
     deleteSavedPlanSnapshot,
@@ -51,12 +57,8 @@ export const HouseholdView: React.FC = () => {
   );
   const [extractLoading, setExtractLoading] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
-  const [pendingPatch, setPendingPatch] = useState<{
-    mode: 'gemini' | 'deterministic_fallback';
-    modelUsed: string | null;
-    extracted: ExtractedConstraintPatch;
-    fallbackReason: string | null;
-  } | null>(null);
+  const [pendingPatch, setPendingPatch] = useState<{ review: ConstraintReview; mode: string; notice: string | null } | null>(null);
+  const [approveSensitive, setApproveSensitive] = useState(false);
 
   // New activity form state
   const [showAddForm, setShowAddForm] = useState(false);
@@ -70,10 +72,13 @@ export const HouseholdView: React.FC = () => {
   const [newDuration, setNewDuration] = useState(30);
   const [newWinStart, setNewWinStart] = useState('13:00');
   const [newWinEnd, setNewWinEnd] = useState('20:00');
-  const [newMode, setNewMode] = useState<TransportMode>('petrol_car');
-  const [newDistance, setNewDistance] = useState<string>('5.5');
-  const [newDestLabel, setNewDestLabel] = useState('Sector 14 Fresh Market');
-  const [newErrandCompat, setNewErrandCompat] = useState(true);
+  const [newMode, setNewMode] = useState<TransportMode>('none');
+  const [newDistance, setNewDistance] = useState<string>('');
+  const [newDestLabel, setNewDestLabel] = useState('');
+  const [newVenueId, setNewVenueId] = useState('');
+  const [newJourneyId, setNewJourneyId] = useState('');
+  const [handoffVerified, setHandoffVerified] = useState(false);
+  const [newErrandCompat, setNewErrandCompat] = useState(false);
   const [newLoadUnits, setNewLoadUnits] = useState(2);
 
   // Saved plan & import/export feedback
@@ -85,14 +90,17 @@ export const HouseholdView: React.FC = () => {
   const handleExtractNl = async () => {
     setExtractError(null);
     setPendingPatch(null);
+    setApproveSensitive(false);
     if (nlInput.trim().length < 5) {
       setExtractError('Please enter at least 5 characters describing your household constraints.');
       return;
     }
     setExtractLoading(true);
     try {
-      const res = await extractConstraintsApi(nlInput, activeHousehold.city);
-      setPendingPatch(res);
+      const requestedHousehold = activeHousehold;
+      const extracted = await Promise.resolve().then(() => extractConstraintsDeterministically(nlInput.trim().slice(0, SYNCMIND_LIMITS.note)));
+      setPendingPatch({ review: previewConstraintPatch(requestedHousehold, extracted),
+        mode: 'deterministic_fallback', notice: 'This note was processed in your browser.' });
     } catch (err) {
       setExtractError(err instanceof Error ? err.message : 'Constraint extraction failed.');
     } finally {
@@ -102,7 +110,7 @@ export const HouseholdView: React.FC = () => {
 
   const handleConfirmPatch = () => {
     if (!pendingPatch) return;
-    applyExtractedConstraintPatch(activeHousehold.id, pendingPatch.extracted);
+    if (!applyConstraintReview(pendingPatch.review, approveSensitive)) return;
     setWorkspaceMsg(`Applied confirmed constraints to ${activeHousehold.anonymousLabel}.`);
     setPendingPatch(null);
   };
@@ -118,7 +126,8 @@ export const HouseholdView: React.FC = () => {
     }
     const startMinute = timeInputToMinute(newStart);
     const windowStartMinute = timeInputToMinute(newWinStart);
-    const windowEndMinute = timeInputToMinute(newWinEnd);
+    const endOnClock = timeInputToMinute(newWinEnd);
+    const windowEndMinute = endOnClock < windowStartMinute ? endOnClock + 1440 : endOnClock;
     if (!newIsFixed && windowEndMinute < windowStartMinute + newDuration) {
       setFormError('Permitted window must be at least as long as the activity duration.');
       return;
@@ -131,12 +140,14 @@ export const HouseholdView: React.FC = () => {
       return;
     }
 
-    const destSlug = newDestLabel.trim()
-      ? `dest-${newDestLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}`
-      : null;
+    const venueId = newVenueId.trim();
+    if (newErrandCompat && (!venueId || !newDestLabel.trim())) {
+      setFormError('Enter an agreed venue identifier and a display name for matching.');
+      return;
+    }
 
     const item: ActivityItem = {
-      id: `act-${activeHousehold.id.toLowerCase()}-${Date.now()}`,
+      id: crypto.randomUUID(),
       householdId: activeHousehold.id,
       title: trimmedTitle,
       category: newCategory,
@@ -146,24 +157,27 @@ export const HouseholdView: React.FC = () => {
       startMinute,
       durationMinutes: Math.max(5, Math.min(480, newDuration)),
       windowStartMinute: newIsFixed ? startMinute : windowStartMinute,
-      windowEndMinute: newIsFixed ? Math.min(1439, startMinute + newDuration) : windowEndMinute,
+      windowEndMinute: newIsFixed ? startMinute + newDuration : windowEndMinute,
       travelBufferMinutes: newEnv === 'outdoor' ? 10 : 0,
       transportMode: newEnv === 'indoor' ? 'none' : newMode,
       roundTripKm: newEnv === 'indoor' ? 0 : parsedKm,
-      destinationId: newErrandCompat ? destSlug : null,
+      destinationId: newEnv === 'outdoor' && newErrandCompat ? venueId : null,
+      journeyId: newEnv === 'outdoor' && newJourneyId.trim() ? newJourneyId.trim() : undefined,
+      handoffVerified: newEnv === 'outdoor' && newErrandCompat && handoffVerified,
       destinationLabel: newDestLabel.trim() || 'Local Destination',
       errandCompatible: newEnv === 'outdoor' && newErrandCompat,
       loadUnits: Math.max(0, Math.min(10, newLoadUnits)),
       isExertionOutdoor: newEnv === 'outdoor' && newCategory === 'exercise',
     };
 
-    addHouseholdActivity(activeHousehold.id, item);
+    if (!addHouseholdActivity(activeHousehold.id, item)) return;
     setNewTitle('');
     setShowAddForm(false);
     setWorkspaceMsg(`Added "${item.title}" to ${activeHousehold.anonymousLabel}.`);
   };
 
   const handleExportJson = () => {
+    if (!window.confirm('This file can include household schedules, saved plans, and location data. Export it to your device?')) return;
     const json = serializeWorkspaceJson(workspace);
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -180,13 +194,17 @@ export const HouseholdView: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      if (file.size > 512_000) {
+        setImportError('Imported file exceeds 512,000 bytes.');
+        return;
+      }
       const text = await file.text();
       const parsed = parseImportedWorkspaceJson(text);
       if (!parsed.ok) {
         setImportError(parsed.error);
         return;
       }
-      importWorkspaceState(parsed.data);
+      if (!importWorkspaceState(parsed.data)) return;
       setWorkspaceMsg(`Imported workspace (${parsed.data.households.length} household profiles).`);
     } catch {
       setImportError('Could not read the selected file.');
@@ -197,6 +215,7 @@ export const HouseholdView: React.FC = () => {
 
   return (
     <div className="space-y-8">
+      <p role="status" aria-live="polite" className={workspaceError ? 'rounded-lg bg-amber-50 p-3 text-sm text-amber-900' : 'sr-only'}>{workspaceError}</p>
       {/* Household Selector & Privacy Notice */}
       <section className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
@@ -225,6 +244,12 @@ export const HouseholdView: React.FC = () => {
               </button>
             ))}
           </div>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-3 text-sm">
+          <button type="button" onClick={addHousehold} disabled={workspace.households.length >= 20} className="text-[#0F766E] underline disabled:opacity-50">Add household</button>
+          <button type="button" disabled={workspace.households.length <= 1} onClick={() => {
+            if (window.confirm('Remove this household from the current local workspace?')) deleteHousehold(activeHousehold.id);
+          }} className="text-red-800 underline disabled:opacity-50">Remove selected household</button>
         </div>
 
         {workspaceMsg && (
@@ -324,6 +349,7 @@ export const HouseholdView: React.FC = () => {
               >
                 <option value="lpg_png">LPG / Piped Natural Gas</option>
                 <option value="electric_induction">Electric / Induction</option>
+                <option value="unspecified">Not specified</option>
                 <option value="biomass_other">Other / Mixed Fuel</option>
               </select>
             </div>
@@ -504,7 +530,7 @@ export const HouseholdView: React.FC = () => {
           <p className="mt-1 text-xs text-[#52625F]">
             Describe your schedule or budget constraints in plain language. Extracted changes are
             always shown for your explicit review before modifying your household profile. Do not
-            enter names, addresses, or phone numbers.
+            enter names, addresses, or phone numbers. The browser processes this note with local rules.
           </p>
         </div>
 
@@ -515,7 +541,7 @@ export const HouseholdView: React.FC = () => {
           <textarea
             id="nl-constraint-input"
             rows={2}
-            maxLength={1200}
+            maxLength={SYNCMIND_LIMITS.note}
             value={nlInput}
             onChange={(e) => setNlInput(e.target.value)}
             className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg bg-white text-[#172B28]"
@@ -531,7 +557,7 @@ export const HouseholdView: React.FC = () => {
               {extractLoading ? 'Extracting Constraints...' : 'Extract Structured Constraints'}
             </button>
             <span className="text-xs text-[#52625F]">
-              Works with Gemini API when configured or deterministic rule-based fallback.
+              Rule-based processing in your browser
             </span>
           </div>
         </div>
@@ -548,26 +574,26 @@ export const HouseholdView: React.FC = () => {
             aria-label="Review extracted constraints"
             className="border border-[#0F766E]/40 bg-[#F0FDFA] rounded-lg p-4 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-[#103B36]">
-                Review Before Applying ({pendingPatch.mode === 'gemini' ? `Gemini · ${pendingPatch.modelUsed}` : 'Deterministic Fallback'})
-              </span>
-              {pendingPatch.fallbackReason && (
-                <span className="text-[#52625F]">{pendingPatch.fallbackReason}</span>
-              )}
-            </div>
-            <p className="text-sm text-[#172B28]">{pendingPatch.extracted.summary}</p>
-            {pendingPatch.extracted.warnings.length > 0 && (
-              <ul className="text-xs text-amber-900 list-disc list-inside">
-                {pendingPatch.extracted.warnings.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
+            <p className="text-sm font-semibold">Review changes for {pendingPatch.review.householdId}</p>
+            <p className="text-xs text-[#52625F]">{pendingPatch.notice ?? pendingPatch.mode}</p>
+            {pendingPatch.review.updates.length === 0 && <p className="text-sm">No changes matched this household.</p>}
+            <ul className="space-y-1 text-sm">
+              {pendingPatch.review.updates.map(({ label, before, after }) => (
+                <li key={label}>{label}: <strong>{String(before)}</strong> → <strong>{String(after)}</strong></li>
+              ))}
+            </ul>
+            {pendingPatch.review.warnings.map((warning, index) => <p className="text-sm text-amber-900" key={index}>{warning}</p>)}
+            {pendingPatch.review.updates.some(({ sensitive }) => sensitive) && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={approveSensitive} onChange={(event) => setApproveSensitive(event.target.checked)} />
+                I approve the listed changes to schedule protections or participation limits.
+              </label>
             )}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={handleConfirmPatch}
+                disabled={!canApplyReview(activeHousehold, pendingPatch.review, approveSensitive)}
                 className="px-3.5 py-2 text-xs font-medium bg-[#103B36] text-white rounded-lg hover:bg-[#0A2623] transition-colors"
               >
                 Confirm &amp; Apply to {activeHousehold.id}
@@ -720,7 +746,7 @@ export const HouseholdView: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div>
                   <label htmlFor="new-act-mode" className="block text-xs font-medium text-[#103B36] mb-1">
-                    Transport Mode
+                    Transport mode
                   </label>
                   <select
                     id="new-act-mode"
@@ -728,6 +754,7 @@ export const HouseholdView: React.FC = () => {
                     onChange={(e) => setNewMode(e.target.value as TransportMode)}
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
+                    <option value="none">No vehicle declared</option>
                     <option value="petrol_car">Petrol Car</option>
                     <option value="cng_car">CNG Car</option>
                     <option value="two_wheeler">Two-Wheeler</option>
@@ -754,15 +781,28 @@ export const HouseholdView: React.FC = () => {
                 </div>
                 <div>
                   <label htmlFor="new-act-dest" className="block text-xs font-medium text-[#103B36] mb-1">
-                    Shared Destination Name
+                    Venue display name
                   </label>
                   <input
                     id="new-act-dest"
                     type="text"
+                    maxLength={100}
                     value={newDestLabel}
                     onChange={(e) => setNewDestLabel(e.target.value)}
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   />
+                </div>
+                <div>
+                  <label htmlFor="new-venue-id" className="block text-xs font-medium text-[#103B36] mb-1">Shared venue identifier</label>
+                  <input id="new-venue-id" maxLength={64} value={newVenueId} onChange={(event) => setNewVenueId(event.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+                  <p className="mt-1 text-xs text-[#52625F]">Use the exact same code only for the same venue in your local workspace.</p>
+                </div>
+                <div>
+                  <label htmlFor="new-journey-id" className="block text-xs font-medium text-[#103B36] mb-1">Existing physical journey identifier (optional)</label>
+                  <input id="new-journey-id" maxLength={64} value={newJourneyId} onChange={(event) => setNewJourneyId(event.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+                  <p className="mt-1 text-xs text-[#52625F]">Give stops already on one journey the same code, mode and round-trip distance.</p>
                 </div>
                 <div>
                   <label htmlFor="new-act-load" className="block text-xs font-medium text-[#103B36] mb-1">
@@ -807,9 +847,16 @@ export const HouseholdView: React.FC = () => {
                   onChange={(e) => setNewErrandCompat(e.target.checked)}
                   className="w-4 h-4 accent-[#0F766E]"
                 />
-                <span>Compatible with CommunitySync pooling</span>
+                <span>Allow this errand to be considered for journey combining</span>
               </label>
             </div>
+
+            {newEnv === 'outdoor' && newErrandCompat && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={handoffVerified} onChange={(event) => setHandoffVerified(event.target.checked)} />
+                I checked the pickup or hand-off can happen at this venue within the allowed window without extra vehicle travel.
+              </label>
+            )}
 
             {formError && (
               <p role="alert" className="text-xs text-red-800">
@@ -832,7 +879,7 @@ export const HouseholdView: React.FC = () => {
             begin.
           </p>
         ) : (
-          <div className="overflow-x-auto border border-slate-200 rounded-lg">
+          <div tabIndex={0} role="region" aria-label="Household activities" className="overflow-x-auto border border-slate-200 rounded-lg">
             <table className="w-full text-left text-xs border-collapse tabular-nums">
               <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
                 <tr>
@@ -862,6 +909,10 @@ export const HouseholdView: React.FC = () => {
                           updateHouseholdActivity(activeHousehold.id, {
                             ...act,
                             startMinute: timeInputToMinute(e.target.value),
+                            ...(act.isFixed ? {
+                              windowStartMinute: timeInputToMinute(e.target.value),
+                              windowEndMinute: timeInputToMinute(e.target.value) + act.durationMinutes,
+                            } : {}),
                           })
                         }
                         className="border border-slate-200 rounded px-1.5 py-1 text-xs bg-white"
@@ -876,6 +927,45 @@ export const HouseholdView: React.FC = () => {
                       <span className="block font-mono">
                         {act.roundTripKm !== null ? `${act.roundTripKm} km` : 'Unknown km'}
                       </span>
+                      {act.environment === 'outdoor' && (
+                        <details className="mt-1">
+                          <summary className="cursor-pointer text-[#0F766E]">Edit journey details</summary>
+                          <form className="mt-2 grid min-w-40 gap-1" onSubmit={(event) => {
+                            event.preventDefault();
+                            const data = new FormData(event.currentTarget);
+                            const transport = TransportModeSchema.safeParse(data.get('transport'));
+                            if (!transport.success) return;
+                            const text = (field: string) => String(data.get(field) ?? '').trim();
+                            const venue = text('venue');
+                            const compatible = Boolean(venue && data.has('compatible'));
+                            const verified = compatible && data.has('verified');
+                            if (updateHouseholdActivity(activeHousehold.id, {
+                              ...act, transportMode: transport.data, roundTripKm: text('km') ? Number(text('km')) : null,
+                              journeyId: text('journey') || undefined, destinationId: venue || null,
+                              errandCompatible: compatible, handoffVerified: verified,
+                            })) setWorkspaceMsg('Saved the edited journey details.');
+                          }}>
+                            <label className="grid gap-1">Mode
+                              <select name="transport" defaultValue={act.transportMode} className="rounded border px-1 py-1">
+                                {Object.values(EMISSION_FACTORS).map(({ mode, label }) => <option key={mode} value={mode}>{label}</option>)}
+                              </select>
+                            </label>
+                            <label className="grid gap-1">Round-trip km
+                              <input name="km" type="number" min={0} max={200} step="any" defaultValue={act.roundTripKm ?? ''} className="rounded border px-1 py-1" />
+                            </label>
+                            <label className="grid gap-1">Shared venue identifier
+                              <input name="venue" maxLength={64} defaultValue={act.destinationId ?? ''} className="rounded border px-1 py-1" />
+                            </label>
+                            <label className="grid gap-1">Existing journey identifier
+                              <input name="journey" maxLength={64} defaultValue={act.journeyId ?? ''} className="rounded border px-1 py-1" />
+                            </label>
+                            <label><input name="compatible" type="checkbox" defaultChecked={act.errandCompatible} /> Allow matching</label>
+                            <label><input name="verified" type="checkbox" defaultChecked={act.handoffVerified} /> Verified pickup without extra vehicle travel</label>
+                            <button type="submit" className="rounded bg-[#103B36] px-2 py-1 text-white">Save journey</button>
+                          </form>
+                        </details>
+                      )}
+
                     </td>
                     <td className="py-2.5 px-3">
                       <label className="inline-flex items-center gap-1.5 cursor-pointer text-[#172B28]">
@@ -886,6 +976,7 @@ export const HouseholdView: React.FC = () => {
                             updateHouseholdActivity(activeHousehold.id, {
                               ...act,
                               isFixed: e.target.checked,
+                              ...(e.target.checked ? { windowStartMinute: act.startMinute, windowEndMinute: act.startMinute + act.durationMinutes } : {}),
                             })
                           }
                           className="accent-[#0F766E]"
@@ -933,7 +1024,7 @@ export const HouseholdView: React.FC = () => {
               type="button"
               onClick={() => {
                 if (!planName.trim()) return;
-                saveCurrentPlanSnapshot(planName);
+                if (!saveCurrentPlanSnapshot(planName)) return;
                 setPlanName('');
                 setWorkspaceMsg('Saved plan snapshot locally for offline access.');
               }}
@@ -946,8 +1037,7 @@ export const HouseholdView: React.FC = () => {
 
           {workspace.savedPlans.length === 0 ? (
             <p className="text-xs text-[#52625F]">
-              No saved snapshots yet. Save a snapshot to recall this household and confirmation
-              state offline at any time.
+              Save the household, forecast and decisions for offline review. Restoring inputs rechecks forecast freshness. Replay uses the archived planning time.
             </p>
           ) : (
             <ul className="divide-y divide-slate-100 border-t border-slate-100">
@@ -958,6 +1048,11 @@ export const HouseholdView: React.FC = () => {
                     <p className="text-[#52625F] font-mono">
                       {new Date(plan.createdAt).toLocaleString()} · {plan.city}
                     </p>
+                    <button type="button" className="mt-1 text-[#0F766E] underline" onClick={() => {
+                      const archive = replaySavedPlan(plan);
+                      setWorkspaceMsg(archive ? `Archive replay for “${plan.name}”: ${archive.potential.distanceDifferenceKm} potential vehicle km avoided, ${archive.confirmed.distanceDifferenceKm} locally confirmed vehicle km avoided. These figures use the saved forecast and planning time.` :
+                        'This older snapshot lacks matching replay provenance. You can restore its saved inputs.');
+                    }}>Replay estimates</button>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
@@ -965,7 +1060,7 @@ export const HouseholdView: React.FC = () => {
                       onClick={() => loadSavedPlanSnapshot(plan.id)}
                       className="text-[#0F766E] font-semibold hover:underline"
                     >
-                      Load
+                      Restore inputs
                     </button>
                     <button
                       type="button"

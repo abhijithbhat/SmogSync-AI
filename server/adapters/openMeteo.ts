@@ -1,3 +1,4 @@
+import { calendarDayDifference, coordinateKey, locationTime, unambiguousLocalEpoch, validTimeZone } from '../../shared/forecastTime';
 import { z } from 'zod';
 import type {
   AirQualitySnapshot,
@@ -32,7 +33,7 @@ const OpenMeteoAirQualityResponseSchema = z.object({
   longitude: z.number(),
   timezone: z.string().optional(),
   hourly: z.object({
-    time: z.array(z.string()).min(1),
+    time: z.array(z.union([z.string(), z.number().int()])).min(1).max(50),
     pm2_5: z.array(z.number().nullable()).min(1),
     pm10: z.array(z.number().nullable()).min(1),
     us_aqi: z.array(z.number().nullable()).optional(),
@@ -82,6 +83,7 @@ export class OpenMeteoAdapter {
     try {
       const response = await this.fetchImpl(url.toString(), {
         method: 'GET',
+        redirect: 'error',
         headers: {
           Accept: 'application/json',
           'User-Agent': 'SmogSyncAI/1.0 (Urban Air Quality Assistant)',
@@ -159,7 +161,9 @@ export class OpenMeteoAdapter {
           );
         }
 
-        const results = parsed.data.results ?? [];
+        const results = (parsed.data.results ?? []).filter(
+          (item) => Boolean(item.timezone && validTimeZone(item.timezone)),
+        );
         // Prioritize Indian cities first while preserving global matches
         const mapped: GeoLocation[] = results
           .sort((a, b) => Number(b.country_code === 'IN') - Number(a.country_code === 'IN'))
@@ -171,7 +175,7 @@ export class OpenMeteoAdapter {
             country: item.country ?? 'Unknown',
             latitude: item.latitude,
             longitude: item.longitude,
-            timezone: item.timezone ?? 'Asia/Kolkata',
+            timezone: item.timezone!,
           }));
 
         this.geocodeCache.set(normalized, mapped, this.geocodeTtlMs);
@@ -189,11 +193,12 @@ export class OpenMeteoAdapter {
   }
 
   async fetchAirQuality(location: GeoLocation): Promise<AirQualitySnapshot> {
-    const cacheKey = `${location.latitude.toFixed(2)},${location.longitude.toFixed(2)},${location.timezone}`;
+    const cacheKey = `${coordinateKey(location)}:${locationTime(Date.now(), location.timezone).slice(0, 10)}`;
     const fresh = this.airQualityCache.getFresh(cacheKey);
     if (fresh) {
       return {
         ...fresh.value,
+        location,
         dataState: 'cached',
         isStale: false,
         notice: 'Served from bounded server cache (retrieved within the last 15 minutes). Forecast values are modelled by Open-Meteo / CAMS, not direct local sensors.',
@@ -209,6 +214,7 @@ export class OpenMeteoAdapter {
         url.searchParams.set('hourly', 'pm2_5,pm10,us_aqi');
         url.searchParams.set('timezone', location.timezone || 'auto');
         url.searchParams.set('forecast_days', '2');
+        url.searchParams.set('timeformat', 'unixtime');
 
         const raw = await this.fetchJsonWithTimeout(url);
         const parsed = OpenMeteoAirQualityResponseSchema.safeParse(raw);
@@ -221,38 +227,32 @@ export class OpenMeteoAdapter {
         }
 
         const { time, pm2_5, pm10, us_aqi } = parsed.data.hourly;
-        const count = Math.min(time.length, pm2_5.length, pm10.length, 48);
+        const nowIso = new Date().toISOString();
+        const resolvedTimezone = location.timezone;
+        if (!validTimeZone(resolvedTimezone) || time.length !== pm2_5.length || time.length !== pm10.length ||
+          (us_aqi && time.length !== us_aqi.length)) {
+          throw new UpstreamApiError('MALFORMED_RESPONSE', 'Forecast timestamps and values did not align.');
+        }
         const hourly: HourlyForecastPoint[] = [];
-
-        const firstDatePrefix = time[0]?.slice(0, 10) ?? '';
-        for (let i = 0; i < count; i++) {
-          const ts = time[i];
-          const hourMatch = ts.match(/T(\d{2}):/);
-          const hourOfDay = hourMatch ? Number.parseInt(hourMatch[1], 10) : i % 24;
-          const datePrefix = ts.slice(0, 10);
-          const dayOffset = datePrefix === firstDatePrefix ? 0 : 1;
-
-          // Explicitly preserve null for missing values — never coerce null to 0
-          const pm25Val = pm2_5[i] !== null && Number.isFinite(pm2_5[i]) ? Math.round((pm2_5[i] as number) * 10) / 10 : null;
-          const pm10Val = pm10[i] !== null && Number.isFinite(pm10[i]) ? Math.round((pm10[i] as number) * 10) / 10 : null;
-          const usAqiRaw = us_aqi?.[i];
-          const usAqiVal =
-            usAqiRaw !== undefined && usAqiRaw !== null && Number.isFinite(usAqiRaw)
-              ? Math.round(usAqiRaw)
-              : null;
-
+        let firstDate = '';
+        let lastEpoch = -Infinity;
+        for (const [i, rawTime] of time.entries()) {
+          const epochMs = typeof rawTime === 'number' ? rawTime * 1000 : unambiguousLocalEpoch(rawTime, resolvedTimezone);
+          if (epochMs === null || !Number.isFinite(epochMs) || Math.abs(epochMs) > 8.64e15 || epochMs <= lastEpoch) {
+            throw new UpstreamApiError('MALFORMED_RESPONSE', 'Forecast timestamps were invalid, ambiguous or duplicated.');
+          }
+          lastEpoch = epochMs;
+          const timestamp = locationTime(epochMs, resolvedTimezone);
+          firstDate ||= timestamp.slice(0, 10);
+          const dayOffset = calendarDayDifference(timestamp, firstDate);
+          if (dayOffset > 1 || timestamp.slice(14) !== '00') {
+            throw new UpstreamApiError('MALFORMED_RESPONSE', 'Forecast did not contain two days of local hourly intervals.');
+          }
           hourly.push({
-            timestamp: ts,
-            hourOfDay: Math.max(0, Math.min(23, hourOfDay)),
-            dayOffset,
-            pm25: pm25Val,
-            pm10: pm10Val,
-            usAqi: usAqiVal,
+            timestamp, epochMs, dayOffset, hourOfDay: Number(timestamp.slice(11, 13)),
+            pm25: pm2_5[i], pm10: pm10[i], usAqi: us_aqi?.[i] ?? null,
           });
         }
-
-        const nowIso = new Date().toISOString();
-        const resolvedTimezone = parsed.data.timezone ?? location.timezone;
 
         const snapshot: AirQualitySnapshot = {
           location: {
@@ -275,7 +275,7 @@ export class OpenMeteoAdapter {
         return snapshot;
       });
 
-      return liveSnapshot;
+      return { ...liveSnapshot, location };
     } catch (err) {
       const stale = this.airQualityCache.getStale(cacheKey);
       if (stale) {
@@ -284,6 +284,7 @@ export class OpenMeteoAdapter {
         });
         return {
           ...stale.value,
+          location,
           dataState: 'cached',
           isStale: true,
           notice: `Live Open-Meteo fetch unavailable (${err instanceof Error ? err.message : 'upstream error'}). Displaying stale cached forecast retrieved at ${stale.value.retrievedAt} — NOT live data.`,

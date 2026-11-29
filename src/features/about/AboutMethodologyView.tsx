@@ -40,11 +40,8 @@ export const AboutMethodologyView: React.FC = () => {
             IndoorShield catalogue eligibility, and ImpactLedger counterfactual accounting.
           </li>
           <li>
-            <strong className="text-[#172B28]">SyncMind GenAI Layer (@google/genai):</strong>{' '}
-            Restricted strictly to natural-language constraint extraction (always reviewed and
-            confirmed by the user before applying) and plain-language explanation of validated
-            engine decisions. Falls back transparently to rule-based logic when API keys or quotas
-            are unavailable.
+            <strong className="text-[#172B28]">SyncMind explanation and constraint review:</strong>{' '}
+            Your browser uses deterministic rules to explain the plan and preview exact proposed constraint changes. External AI processing is disabled in the public application.
           </li>
         </ul>
       </section>
@@ -88,9 +85,9 @@ export const AboutMethodologyView: React.FC = () => {
           <h3 className="text-base font-semibold text-[#103B36]">Privacy &amp; Data Policy</h3>
           <ul className="list-disc list-inside space-y-1.5 text-xs text-[#52625F] leading-relaxed">
             <li>No mandatory user accounts, no cloud database, and no hidden analytics or ads.</li>
-            <li>Household profiles use anonymous identifiers (e.g., HH-A101) — never collect names, street addresses, phone numbers, medical records, or children&apos;s schedules.</li>
-            <li>All plans persist locally in versioned browser <code className="font-mono">localStorage</code> and can be exported or erased with one click.</li>
-            <li>External calls send only city search strings/approximate coordinates to Open-Meteo and anonymized constraint summaries to SyncMind when explicitly triggered.</li>
+            <li>Use anonymous labels. Household notes and activity names can contain personal information if you enter it. Skip names, addresses, phone numbers, and medical details.</li>
+            <li>Plans and forecast caches use browser storage. Browser exports can include schedules and locations.</li>
+            <li>AirPulse sends city queries or chosen coordinates to Open-Meteo through the app. The browser handles SyncMind notes and explanations locally.</li>
           </ul>
         </div>
 
@@ -100,9 +97,9 @@ export const AboutMethodologyView: React.FC = () => {
           </h3>
           <ul className="list-disc list-inside space-y-1.5 text-xs text-[#52625F] leading-relaxed">
             <li>Untrusted user notes are isolated as data and validated with strict Zod schemas.</li>
-            <li>AI responses cannot override FairAir violations, alter numeric totals, or cite unapproved indoor source URLs.</li>
+            <li>The assistant renders plan values from deterministic results and uses catalogue IDs for evidence cards.</li>
             <li>Semantic HTML landmarks, skip-to-content navigation, visible keyboard focus, non-color-only status messaging, reduced-motion support, and accessible tabular equivalents for all charts.</li>
-            <li>Automated axe-core checks supplement (and do not replace) manual keyboard and screen-reader testing.</li>
+            <li>The browser suite samples axe rules and keyboard interactions. Screen-reader coverage requires manual testing.</li>
           </ul>
         </div>
       </section>

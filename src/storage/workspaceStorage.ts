@@ -3,7 +3,11 @@ import {
   WorkspaceStateV1Schema,
   type AirQualitySnapshot,
   type WorkspaceStateV1,
+  type HouseholdProfile,
+  type GeoLocation,
 } from '../../shared/schemas/domain';
+import { coordinateKey } from '../../shared/forecastTime';
+import { FORECAST_FRESH_MS } from '../domain/exposure/environment';
 import { DEMO_SCENARIOS } from '../data/fixtures/shantiDemo';
 
 export const WORKSPACE_STORAGE_KEY = 'smogsync_workspace_v1';
@@ -17,11 +21,27 @@ export function createDefaultWorkspaceState(): WorkspaceStateV1 {
     language: 'en',
     onboardingCompleted: false,
     activeScenarioId: defaultScenario.id,
+    forecastSelection: { kind: 'demo', scenarioId: defaultScenario.id },
     activeHouseholdId: defaultScenario.households[0].id,
     households: structuredClone(defaultScenario.households),
     routineDecisions: {},
     proposalConfirmations: {},
     savedPlans: [],
+  };
+}
+
+export function createPersonalHousehold(id: string, label = 'My household'): HouseholdProfile {
+  return {
+    id, anonymousLabel: label, city: 'Choose a location', memberCount: 1, priorities: [], budgetCategory: 'zero_budget',
+    equipment: {
+      hasHepaPurifier: false, hasKitchenExhaust: false, hasCrossVentilation: false,
+      hasN95Masks: false, hasDampMop: false, usesIncenseOrDhoop: false, cookingFuel: 'unspecified',
+    },
+    communityPrefs: {
+      voluntaryParticipation: false, adultManagedConfirmed: false,
+      maxAdditionalTimeMinutes: 0, maxAdditionalExposureUgH: 0, carryingCapacityUnits: 1,
+    },
+    activities: [],
   };
 }
 
@@ -86,17 +106,24 @@ export function clearAllLocalWorkspaceData(): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
-    window.localStorage.removeItem(AIR_QUALITY_CACHE_KEY);
+    const forecastKeys = Array.from({ length: window.localStorage.length }, (_, i) => window.localStorage.key(i));
+    forecastKeys.filter((key) => key?.startsWith(AIR_QUALITY_CACHE_KEY)).forEach((key) => window.localStorage.removeItem(key!));
   } catch {
-    // Ignore storage access errors in restricted private browsing modes
+    // Browser storage can be disabled.
   }
+  if (typeof caches !== 'undefined') void caches.delete('smogsync-airquality-api').catch(() => {});
 }
 
 export function saveCachedAirQualitySnapshot(snapshot: AirQualitySnapshot): void {
   if (typeof window === 'undefined') return;
   if (snapshot.dataState === 'demo' || snapshot.dataState === 'unavailable') return;
   try {
-    window.localStorage.setItem(AIR_QUALITY_CACHE_KEY, JSON.stringify(snapshot));
+    const keys = Array.from({ length: window.localStorage.length }, (_, i) => window.localStorage.key(i))
+      .filter((key): key is string => Boolean(key?.startsWith(`${AIR_QUALITY_CACHE_KEY}:`)));
+    const key = `${AIR_QUALITY_CACHE_KEY}:${coordinateKey(snapshot.location)}`;
+    window.localStorage.removeItem(key);
+    if (keys.length >= 8 && !keys.includes(key)) window.localStorage.removeItem(keys[0]);
+    window.localStorage.setItem(key, JSON.stringify(snapshot));
   } catch {
     // Ignore quota errors
   }
@@ -106,17 +133,18 @@ export function saveCachedAirQualitySnapshot(snapshot: AirQualitySnapshot): void
  * Loads locally cached environmental data for offline access.
  * ALWAYS marks dataState='cached' and never misrepresents cached data as live.
  */
-export function loadCachedAirQualitySnapshot(): AirQualitySnapshot | null {
+export function loadCachedAirQualitySnapshot(location: GeoLocation): AirQualitySnapshot | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(AIR_QUALITY_CACHE_KEY);
+    const raw = window.localStorage.getItem(`${AIR_QUALITY_CACHE_KEY}:${coordinateKey(location)}`);
     if (!raw) return null;
     const parsed = AirQualitySnapshotSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) return null;
+    if (!parsed.success || coordinateKey(parsed.data.location) !== coordinateKey(location)) return null;
     const ageMs = Date.now() - Date.parse(parsed.data.retrievedAt);
-    const isStale = !Number.isFinite(ageMs) || ageMs > 15 * 60 * 1000;
+    const isStale = parsed.data.isStale || !Number.isFinite(ageMs) || ageMs > FORECAST_FRESH_MS || ageMs < -60_000;
     return {
       ...parsed.data,
+      location,
       dataState: 'cached',
       isStale,
       notice: `Offline/browser-cached forecast originally retrieved at ${parsed.data.retrievedAt}. This is NOT live environmental data.`,

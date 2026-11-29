@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Download, RefreshCw, WifiOff, X } from 'lucide-react';
+import { ModalDialog } from '../ui/ModalDialog';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 
@@ -35,13 +36,8 @@ export const PWAInstallButton: React.FC<{ label?: string }> = ({ label = 'Instal
         </button>
 
         {showIOSGuide && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ios-install-title"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-          >
-            <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl p-6">
+          <ModalDialog labelledBy="ios-install-title" onDismiss={() => setShowIOSGuide(false)}
+            className="m-auto w-[calc(100%-2rem)] max-w-sm rounded-xl border border-slate-200 bg-white p-6">
               <div className="flex items-start justify-between gap-4">
                 <h2 id="ios-install-title" className="text-base font-semibold text-[#103B36]">
                   Install SmogSync AI on iPhone / iPad
@@ -50,6 +46,7 @@ export const PWAInstallButton: React.FC<{ label?: string }> = ({ label = 'Instal
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
                   aria-label="Close installation instructions"
+                  data-dialog-initial-focus
                   className="p-1 text-[#52625F] hover:text-[#172B28] rounded"
                 >
                   <X className="w-4 h-4" aria-hidden="true" />
@@ -67,8 +64,7 @@ export const PWAInstallButton: React.FC<{ label?: string }> = ({ label = 'Instal
               >
                 Done
               </button>
-            </div>
-          </div>
+          </ModalDialog>
         )}
       </>
     );

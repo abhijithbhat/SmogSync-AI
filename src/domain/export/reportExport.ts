@@ -14,8 +14,10 @@ import { formatMinuteOfDay } from '../exposure/exposureProxy';
  */
 export function sanitizeCsvCell(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) return '';
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   let str = String(value);
-  if (/^[=+\-@\t\r]/.test(str)) {
+  const interpreted = str.normalize('NFKC').replace(/^[\s\u200B-\u200F\uFEFF]+/, '');
+  if (/^[=+\-@]/.test(interpreted) || /^[\t\r\n]/.test(str)) {
     str = `'${str}`;
   }
   const escaped = str.replace(/"/g, '""');
@@ -31,7 +33,7 @@ export function generateImpactCsvReport(
   proposals: readonly ConsolidationProposal[],
   ledger: ImpactLedgerReport,
 ): string {
-  const rows: string[][] = [
+  const rows: (string | number)[][] = [
     ['SmogSync AI — Counterfactual Impact & Plan Report'],
     ['Generated At (UTC)', new Date().toISOString()],
     ['Location', `${airQuality.location.name}, ${airQuality.location.country}`],
@@ -44,50 +46,50 @@ export function generateImpactCsvReport(
     ['Summary Metric', 'Potential Planned', 'User-Confirmed Planned', 'Units'],
     [
       'Baseline Motorized Vehicle Trips',
-      String(ledger.potential.baselineVehicleTrips),
-      String(ledger.confirmed.baselineVehicleTrips),
+      ledger.potential.baselineVehicleTrips,
+      ledger.confirmed.baselineVehicleTrips,
       'trips',
     ],
     [
       'Proposed Motorized Vehicle Trips',
-      String(ledger.potential.proposedVehicleTrips),
-      String(ledger.confirmed.proposedVehicleTrips),
+      ledger.potential.proposedVehicleTrips,
+      ledger.confirmed.proposedVehicleTrips,
       'trips',
     ],
     [
       'Motorized Trips Avoided',
-      String(ledger.potential.tripsAvoided),
-      String(ledger.confirmed.tripsAvoided),
+      ledger.potential.tripsAvoided,
+      ledger.confirmed.tripsAvoided,
       'trips',
     ],
     [
       'Baseline Vehicle Distance',
-      String(ledger.potential.baselineVehicleKm),
-      String(ledger.confirmed.baselineVehicleKm),
+      ledger.potential.baselineVehicleKm,
+      ledger.confirmed.baselineVehicleKm,
       'km',
     ],
     [
       'Proposed Vehicle Distance',
-      String(ledger.potential.proposedVehicleKm),
-      String(ledger.confirmed.proposedVehicleKm),
+      ledger.potential.proposedVehicleKm,
+      ledger.confirmed.proposedVehicleKm,
       'km',
     ],
     [
       'Vehicle Distance Avoided',
-      String(ledger.potential.distanceDifferenceKm),
-      String(ledger.confirmed.distanceDifferenceKm),
+      ledger.potential.distanceDifferenceKm,
+      ledger.confirmed.distanceDifferenceKm,
       'km',
     ],
     [
       'Outdoor Exposure Proxy Change (Signed)',
-      ledger.potential.exposureDifferenceUgH !== null ? String(ledger.potential.exposureDifferenceUgH) : 'N/A',
-      ledger.confirmed.exposureDifferenceUgH !== null ? String(ledger.confirmed.exposureDifferenceUgH) : 'N/A',
+      ledger.potential.exposureDifferenceUgH !== null ? ledger.potential.exposureDifferenceUgH : 'N/A',
+      ledger.confirmed.exposureDifferenceUgH !== null ? ledger.confirmed.exposureDifferenceUgH : 'N/A',
       'ug*h/m3',
     ],
     [
       'Illustrative Tailpipe CO2 Avoided (Not PM2.5/AQI)',
-      ledger.potential.illustrativeCo2SavedKg !== null ? String(ledger.potential.illustrativeCo2SavedKg) : 'N/A',
-      ledger.confirmed.illustrativeCo2SavedKg !== null ? String(ledger.confirmed.illustrativeCo2SavedKg) : 'N/A',
+      ledger.potential.illustrativeCo2SavedKg !== null ? ledger.potential.illustrativeCo2SavedKg : 'N/A',
+      ledger.confirmed.illustrativeCo2SavedKg !== null ? ledger.confirmed.illustrativeCo2SavedKg : 'N/A',
       'kg CO2',
     ],
     [],
@@ -109,9 +111,9 @@ export function generateImpactCsvReport(
       t.status,
       formatMinuteOfDay(t.baselineStartMinute),
       formatMinuteOfDay(t.proposedStartMinute),
-      t.baselineExposureUgH !== null ? String(t.baselineExposureUgH) : 'Missing Data',
-      t.proposedExposureUgH !== null ? String(t.proposedExposureUgH) : 'Missing Data',
-      t.exposureDeltaUgH !== null ? String(t.exposureDeltaUgH) : 'Missing Data',
+      t.baselineExposureUgH !== null ? t.baselineExposureUgH : 'Missing Data',
+      t.proposedExposureUgH !== null ? t.proposedExposureUgH : 'Missing Data',
+      t.exposureDeltaUgH !== null ? t.exposureDeltaUgH : 'Missing Data',
       t.userDecision,
       t.reason,
     ]),
@@ -133,8 +135,8 @@ export function generateImpactCsvReport(
       p.carrierHouseholdLabel,
       p.status,
       p.localConfirmation,
-      String(p.tripsAvoided),
-      p.kmSaved !== null ? String(p.kmSaved) : 'Missing Data',
+      p.tripsAvoided,
+      p.kmSaved !== null ? p.kmSaved : 'Missing Data',
       p.fairness.violations.map((v) => v.code).join('; ') || 'None',
       p.rationale,
     ]),
@@ -156,8 +158,8 @@ export type WorkspaceImportResult =
  * Protects against malformed JSON, oversized payloads, and schema violations.
  */
 export function parseImportedWorkspaceJson(rawJson: string): WorkspaceImportResult {
-  if (rawJson.length > 512_000) {
-    return { ok: false, error: 'Imported file exceeds the 500 KB safety limit.' };
+  if (new TextEncoder().encode(rawJson).byteLength > 512_000) {
+    return { ok: false, error: 'Imported file exceeds 512,000 bytes.' };
   }
   let parsed: unknown;
   try {

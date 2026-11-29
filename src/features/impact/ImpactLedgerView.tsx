@@ -3,8 +3,7 @@ import { Download, FileSpreadsheet } from 'lucide-react';
 import { useAppContext } from '../../app/AppContext';
 import { DEMO_SCENARIOS } from '../../data/fixtures/shantiDemo';
 import { EMISSION_FACTORS } from '../../data/evidence/emissionFactors';
-import { optimiseHouseholdRoutine } from '../../domain/scheduling/routineShift';
-import { generateCommunityProposals } from '../../domain/matching/communitySync';
+import { buildEffectivePlan } from '../../domain/plan/effectivePlan';
 import { buildImpactLedger } from '../../domain/impact/impactLedger';
 import {
   generateImpactCsvReport,
@@ -18,17 +17,14 @@ export const ImpactLedgerView: React.FC = () => {
     allRoutineTraces,
     communityProposals,
     impactLedger,
+    effectivePlan,
     loadDemoScenario,
   } = useAppContext();
 
   // Compute live comparison across all 3 built-in scenario presets using the exact same deterministic engines
   const scenarioComparison = useMemo(() => {
     return DEMO_SCENARIOS.map((preset) => {
-      const traces = preset.households.flatMap((hh) =>
-        optimiseHouseholdRoutine(hh, preset.forecast.hourly, {}),
-      );
-      const comm = generateCommunityProposals(preset.households, preset.forecast.hourly, {});
-      const ledger = buildImpactLedger(preset.households, traces, comm.proposals);
+      const ledger = buildImpactLedger(buildEffectivePlan(preset.households, preset.forecast.hourly));
       return {
         id: preset.id,
         name: preset.name,
@@ -60,6 +56,7 @@ export const ImpactLedgerView: React.FC = () => {
   };
 
   const handleDownloadJson = () => {
+    if (!window.confirm('This report can include locations and household schedules. Export it to your device?')) return;
     const payload = JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
@@ -71,6 +68,8 @@ export const ImpactLedgerView: React.FC = () => {
           retrievedAt: airQuality.retrievedAt,
         },
         impactLedger,
+        forecast: airQuality,
+        forecastRevision: effectivePlan.forecastRevision,
         workspace: JSON.parse(serializeWorkspaceJson(workspace)),
       },
       null,
@@ -133,7 +132,7 @@ export const ImpactLedgerView: React.FC = () => {
         <h3 className="text-base font-semibold text-[#103B36]">
           Counterfactual Metrics Reconciliation
         </h3>
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+        <div tabIndex={0} role="region" aria-label="Planned impact totals" className="overflow-x-auto border border-slate-200 rounded-lg">
           <table className="w-full text-left text-xs border-collapse tabular-nums">
             <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
               <tr>
@@ -240,7 +239,7 @@ export const ImpactLedgerView: React.FC = () => {
         <h3 className="text-base font-semibold text-[#103B36]">
           Community Workload &amp; Exposure Burden Distribution
         </h3>
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+        <div tabIndex={0} role="region" aria-label="Participant burdens" className="overflow-x-auto border border-slate-200 rounded-lg">
           <table className="w-full text-left text-xs border-collapse tabular-nums">
             <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
               <tr>
@@ -284,7 +283,7 @@ export const ImpactLedgerView: React.FC = () => {
           </p>
         </div>
 
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+        <div tabIndex={0} role="region" aria-label="Synthetic scenario comparisons" className="overflow-x-auto border border-slate-200 rounded-lg">
           <table className="w-full text-left text-xs border-collapse tabular-nums">
             <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
               <tr>
@@ -356,7 +355,7 @@ export const ImpactLedgerView: React.FC = () => {
               CO2 = Σ (avoided motorized km × vehicle-specific g CO2/km) ÷ 1000. CO2 is strictly
               separated from PM2.5, PM10, and local AQI.
             </p>
-            <div className="overflow-x-auto border border-slate-200 rounded-lg">
+            <div tabIndex={0} role="region" aria-label="Methodology assumptions" className="overflow-x-auto border border-slate-200 rounded-lg">
               <table className="w-full text-left border-collapse">
                 <thead className="bg-slate-50 text-[#103B36] border-b border-slate-200">
                   <tr>

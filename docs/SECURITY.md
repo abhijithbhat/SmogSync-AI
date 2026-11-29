@@ -1,23 +1,17 @@
-# Security & Privacy Architecture — SmogSync AI
+# Security and privacy
 
-## 1. Server-Side Safeguards
+## Browser and data
 
-- **Secret Isolation:** `GEMINI_API_KEY` is read strictly on the server via `process.env`. No credentials are exposed in `VITE_*` variables, client bundles, health endpoints, or logs.
-- **Fixed Upstream Allowlist:** Outbound environmental fetches construct URLs strictly from hardcoded Open-Meteo endpoints (`geocoding-api.open-meteo.com/v1/search` and `air-quality-api.open-meteo.com/v1/air-quality`). User-supplied arbitrary outbound URLs are never accepted.
-- **Input & Payload Bounds:** Express JSON body limit is `64kb`. All route queries and bodies are validated via strict Zod schemas (latitude `-90..90`, longitude `-180..180`, max string lengths, max 20 households / 100 errands).
-- **Rate Limiting & Timeouts:** Bounded sliding-window rate limiter protects `/api/air-quality/*` (45 req/min) and `/api/syncmind/*` (12 req/min) with HTTP 429 + `Retry-After`. Upstream fetches and Gemini calls use 8s timeouts (never retrying timeouts) with automatic fallback.
-- **CORS & Security Headers:** Same-origin frontend-to-backend requests are supported by default with `Cross-Origin-Resource-Policy: same-origin` and no wildcard CORS headers. Cross-origin access requires an explicit comma-separated origin list in optional `ALLOWED_ORIGIN`; wildcard `*` entries are rejected and unauthorized cross-origin `OPTIONS` preflights return HTTP 403. Sets `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, disables `x-powered-by`, and returns sanitized error JSON with no stack traces. Structured logs exclude request bodies and secrets.
+Household profiles, decision revisions and archives remain in versioned browser storage. Data remains available on the same browser until cleared. On a shared device, erase your workspace when you finish and keep exported JSON or CSV files private. Reset removes workspace and forecast keys and requests removal of the older forecast service-worker cache. App-shell static assets remain cached for offline use.
 
-## 2. Frontend & Data Export Safeguards
+The default UI parses household notes and renders explanations in the browser. Its AirPulse actions send city search queries and selected coordinates to the app's proxy, which sends those fields to Open-Meteo. The explicit geolocation action rounds browser coordinates before use and uses the device’s time zone. City search uses the geocoder’s time zone. Structured application logs use route names and error codes.
 
-- **Safe Rendering:** React JSX text binding only; zero `dangerouslySetInnerHTML`, zero `eval`, zero dynamic script execution.
-- **CSV Formula Injection Mitigation:** `sanitizeCsvCell()` neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) with a leading `'`.
-- **Validated Workspace Imports:** `parseImportedWorkspaceJson()` enforces a 500 KB ceiling and strict `WorkspaceStateV1Schema` validation before updating client state.
-- **Prompt Injection Defense:** User text sent to SyncMind is wrapped inside `<untrusted_user_input>` data tags; outputs are validated against strict Zod schemas, and indoor recommendation IDs are filtered against the approved static EPA catalogue allowlist.
+The optional direct JSON SyncMind API uses the same deterministic rules. It processes submitted data on the deployment's server. An injected model adapter supports controlled verification with neutral fact IDs and allowlisted vocabulary. The public app ignores external AI enablement requests and does not read a Gemini key. Operator, regional, audience, provider and disclosure requirements must be settled before introducing external processing. [Gemini API terms](https://aistudio.google.com/docs/terms)
 
-## 3. Privacy & Known MVP Limitations
+## API and release controls
 
-- **Minimal Collection:** No accounts, no tracking, no names, no home addresses, no medical records, and no children's schedules. All persistence is browser-local `localStorage` with one-click deletion.
-- **Documented Limitations:**
-  1. Browser `localStorage` is unencrypted on shared devices; users should avoid entering PII into free-text notes.
-  2. In-memory rate limiting is per runtime instance; public high-traffic deployments should pair the API with an edge/CDN rate limiter or disable `GEMINI_API_KEY` to run in pure deterministic demonstration mode.
+API JSON requests use typed schemas and a 64 KiB cap. Forecast requests strictly validate coordinates and time zone, construct fixed Open-Meteo URLs and reject redirects. Same-origin deployment is the default. The optional CORS allowlist controls browser cross-origin reads. Production sets a restrictive script and frame CSP.
+
+The public process limits direct client requests, total requests and concurrency. It ignores request-supplied forwarding identity by default. Multiple serverless instances have separate limits. Use deployment-native quota controls and verify trusted ingress before relying on a global user quota.
+
+Imports enforce file bytes, IDs, activity ownership and journey consistency before update. Spreadsheet exports neutralise common formula prefixes in user strings while keeping numbers numeric. Run the quiet release scan and review the advisory job before publishing. The pattern scan covers common credential formats. [.github workflow](../.github/workflows/ci.yml)

@@ -44,7 +44,8 @@ test('GET /api/health returns healthy service metadata without leaking secrets',
     assert.equal(bodyText.includes('super-secret-value'), false);
     const json = JSON.parse(bodyText);
     assert.equal(json.status, 'ok');
-    assert.equal(json.aiConfigured, true);
+    assert.equal(json.aiConfigured, false);
+    assert.equal(json.externalAiProcessing, 'disabled');
     assert.equal(json.corsMode, 'same_origin_default');
   } finally {
     await srv.close();
@@ -56,11 +57,10 @@ test('Environment config defaults safely when all optional env vars are missing 
   const emptyConfig = loadServerConfig({});
   assert.equal(emptyConfig.port, 3000);
   assert.equal(emptyConfig.nodeEnv, 'development');
-  assert.equal(emptyConfig.geminiApiKey, null);
+  assert.equal(emptyConfig.externalAiProcessing, 'disabled');
   assert.equal(emptyConfig.geminiModel, 'gemini-4-hydrogen');
   assert.deepEqual(emptyConfig.allowedOrigins, []);
   assert.equal(emptyConfig.wildcardOriginRejected, false);
-  assert.equal(emptyConfig.appUrl, null);
 
   // 2. Wildcard '*' and invalid origins are rejected; valid explicit origins are normalized
   const mixedConfig = loadServerConfig({
@@ -349,4 +349,46 @@ test('SyncMind handles Gemini double success, malformed output fallback, missing
   });
   assert.equal(recovered.mode, 'deterministic_fallback');
   assert.ok(recovered.answer.includes('Civic Medical Plaza'));
+});
+
+test('Disabled external processing stays disabled and malformed JSON, invalid content type and oversize bodies have client errors', async () => {
+  const app = createApiApp({
+    config: loadServerConfig({ EXTERNAL_AI_PROCESSING: 'enabled', GEMINI_API_KEY: 'test-placeholder' }),
+    disableRateLimiting: true,
+  });
+  const srv = await startTestServer(app);
+  try {
+    const route = `${srv.baseUrl}/api/syncmind/extract`;
+    for (const [body, contentType, status, code] of [
+      ['{"text":', 'application/json', 400, 'INVALID_JSON'],
+      ['sample', 'text/plain', 415, 'JSON_REQUIRED'],
+      [JSON.stringify({ text: 'x'.repeat(65_536) }), 'application/json', 413, 'PAYLOAD_TOO_LARGE'],
+    ] as const) {
+      const res = await fetch(route, { method: 'POST', headers: { 'content-type': contentType }, body });
+      assert.equal(res.status, status);
+      assert.equal((await res.json()).code, code);
+    }
+    const res = await fetch(route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":"My work timing is fixed."}' });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).mode, 'deterministic_fallback');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Vercel catch-all exports the same key-free JSON API handler', async () => {
+  const { default: handler } = await import('../../api/[...route]');
+  const { readFile } = await import('node:fs/promises');
+  const config = JSON.parse(await readFile(new URL('../../vercel.json', import.meta.url), 'utf8'));
+  assert.deepEqual(config.rewrites.map(({ source }: { source: string }) => source), [
+    '/dashboard', '/household', '/routine', '/community', '/indoor', '/impact', '/assistant', '/about',
+  ]);
+  const srv = await startTestServer(handler);
+  try {
+    assert.equal((await (await fetch(srv.baseUrl + '/api/health')).json()).aiMode, 'deterministic_fallback');
+    assert.equal((await (await fetch(srv.baseUrl + '/api/ready')).json()).status, 'ready');
+    const unknown = await fetch(srv.baseUrl + '/api/unknown');
+    assert.equal(unknown.status, 404);
+    assert.equal((await unknown.json()).code, 'NOT_FOUND');
+  } finally { await srv.close(); }
 });

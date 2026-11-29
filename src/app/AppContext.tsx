@@ -4,7 +4,6 @@ import type {
   AirQualitySnapshot,
   ConsolidationProposal,
   EligibleIndoorRecommendation,
-  ExtractedConstraintPatch,
   GeoLocation,
   HouseholdProfile,
   ImpactLedgerReport,
@@ -15,15 +14,21 @@ import type {
   WorkspaceStateV1,
 } from '../../shared/schemas/domain';
 import { DEMO_SCENARIOS, getDemoScenarioById } from '../data/fixtures/shantiDemo';
-import { findLowerPollutionWindows, type LowerPollutionWindow } from '../domain/exposure/exposureProxy';
-import { optimiseHouseholdRoutine } from '../domain/scheduling/routineShift';
-import { generateCommunityProposals } from '../domain/matching/communitySync';
+import type { LowerPollutionWindow } from '../domain/exposure/exposureProxy';
+import { getEnvironmentalContext, unavailableForecast } from '../domain/exposure/environment';
+import { coordinateKey } from '../../shared/forecastTime';
+import { WorkspaceStateV1Schema } from '../../shared/schemas/domain';
+import { PLAN_METHODOLOGY } from '../domain/plan/revision';
+import { createLatestRequestGate } from '../services/api/latestRequest';
+import { canApplyReview, type ConstraintReview } from '../domain/household/constraintReview';
+import { buildEffectivePlan, type EffectivePlan } from '../domain/plan/effectivePlan';
 import { selectIndoorRecommendations } from '../domain/recommendations/indoorShield';
 import { buildImpactLedger } from '../domain/impact/impactLedger';
 import { fetchAirQualityApi } from '../services/api/client';
 import {
   clearAllLocalWorkspaceData,
   createDefaultWorkspaceState,
+  createPersonalHousehold,
   loadCachedAirQualitySnapshot,
   loadWorkspaceState,
   saveCachedAirQualitySnapshot,
@@ -51,6 +56,8 @@ export interface AppContextValue {
   setActiveHouseholdId: (id: string) => void;
   airQuality: AirQualitySnapshot;
   airQualityLoading: boolean;
+  environment: ReturnType<typeof getEnvironmentalContext>;
+  workspaceError: string | null;
   airQualityError: string | null;
   corruptionNotice: string | null;
   dismissCorruptionNotice: () => void;
@@ -60,22 +67,25 @@ export interface AppContextValue {
   communityProposals: ConsolidationProposal[];
   indoorRecommendations: EligibleIndoorRecommendation[];
   impactLedger: ImpactLedgerReport;
+  effectivePlan: EffectivePlan;
   // Actions
   completeOnboarding: (loadDemo?: boolean) => void;
   loadDemoScenario: (scenarioId?: string) => void;
   selectLiveLocation: (location: GeoLocation) => Promise<void>;
   useSyntheticForecast: () => void;
-  updateHousehold: (updated: HouseholdProfile) => void;
-  addHouseholdActivity: (householdId: string, activity: ActivityItem) => void;
-  updateHouseholdActivity: (householdId: string, activity: ActivityItem) => void;
+  updateHousehold: (updated: HouseholdProfile) => boolean;
+  addHousehold: () => boolean;
+  deleteHousehold: (id: string) => boolean;
+  addHouseholdActivity: (householdId: string, activity: ActivityItem) => boolean;
+  updateHouseholdActivity: (householdId: string, activity: ActivityItem) => boolean;
   deleteHouseholdActivity: (householdId: string, activityId: string) => void;
-  applyExtractedConstraintPatch: (householdId: string, patch: ExtractedConstraintPatch) => void;
+  applyConstraintReview: (review: ConstraintReview, allowSensitive: boolean) => boolean;
   setRoutineDecision: (activityId: string, decision: UserDecisionState) => void;
   setProposalConfirmation: (proposalId: string, state: ProposalConfirmationState) => void;
-  saveCurrentPlanSnapshot: (name: string) => void;
+  saveCurrentPlanSnapshot: (name: string) => boolean;
   loadSavedPlanSnapshot: (planId: string) => void;
   deleteSavedPlanSnapshot: (planId: string) => void;
-  importWorkspaceState: (next: WorkspaceStateV1) => void;
+  importWorkspaceState: (next: WorkspaceStateV1) => boolean;
   resetAllLocalData: () => void;
 }
 
@@ -104,14 +114,38 @@ function shouldAutostartFromUrl(): boolean {
   return params.get('autostart') === '1';
 }
 
+function forecastForWorkspace(workspace: WorkspaceStateV1): AirQualitySnapshot {
+  const selection = workspace.forecastSelection;
+  if (selection?.kind === 'live') return loadCachedAirQualitySnapshot(selection.location) ?? unavailableForecast(selection.location);
+  if (selection?.kind === 'personal') return unavailableForecast({
+    id: 'unselected', name: 'Select your location', country: 'India', latitude: 0, longitude: 0, timezone: 'Asia/Kolkata',
+  });
+  return getDemoScenarioById(selection?.scenarioId ?? workspace.activeScenarioId).forecast;
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const initialLoad = useMemo(() => loadWorkspaceState(), []);
   const autostart = useMemo(() => shouldAutostartFromUrl(), []);
 
-  const [workspace, setWorkspace] = useState<WorkspaceStateV1>(() => ({
+  const [workspace, setWorkspaceState] = useState<WorkspaceStateV1>(() => ({
     ...initialLoad.state,
     onboardingCompleted: initialLoad.state.onboardingCompleted || autostart,
   }));
+  const workspaceRef = useRef(workspace);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const setWorkspace = useCallback((change: WorkspaceStateV1 | ((current: WorkspaceStateV1) => WorkspaceStateV1)): boolean => {
+    const candidate = typeof change === 'function' ? change(workspaceRef.current) : change;
+    const checked = WorkspaceStateV1Schema.safeParse(candidate);
+    if (!checked.success) {
+      setWorkspaceError(checked.error.issues[0]?.message ?? 'Invalid workspace change.');
+      return false;
+    }
+    // The validator checks invariants while the immutable update preserves unchanged references.
+    workspaceRef.current = candidate;
+    setWorkspaceState(candidate);
+    setWorkspaceError(null);
+    return true;
+  }, []);
   const [corruptionNotice, setCorruptionNotice] = useState<string | null>(
     initialLoad.recoveredFromCorruption
       ? 'Previous saved browser data could not be validated and was safely reset to the default demonstration workspace.'
@@ -119,13 +153,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
   const [activeView, setActiveViewState] = useState<AppViewId>(getInitialViewFromLocation);
 
-  const [airQuality, setAirQuality] = useState<AirQualitySnapshot>(() => {
-    const scenario = getDemoScenarioById(initialLoad.state.activeScenarioId);
-    return scenario.forecast;
-  });
+  const [snapshot, setAirQuality] = useState(() => forecastForWorkspace(initialLoad.state));
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const environmentClock = snapshot.dataState === 'demo' ? 0 : now;
+  const environment = useMemo(() => getEnvironmentalContext(snapshot, environmentClock), [snapshot, environmentClock]);
+  const airQuality = useMemo(() => environment.stale ? {
+    ...snapshot, dataState: 'cached' as const, isStale: true,
+    notice: 'Stored forecast expired. Refresh this location before using it to plan.',
+  } : snapshot, [environment.stale, snapshot]);
   const [airQualityLoading, setAirQualityLoading] = useState(false);
   const [airQualityError, setAirQualityError] = useState<string | null>(null);
-  const forecastAbortRef = useRef<AbortController | null>(null);
+  const forecastGate = useMemo(createLatestRequestGate, []);
 
   const setActiveView = useCallback((view: AppViewId) => {
     setActiveViewState(view);
@@ -133,6 +175,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const targetPath = view === 'dashboard' ? '/' : `/${view}`;
       if (window.location.pathname !== targetPath) {
         window.history.pushState({ view }, '', targetPath);
+        window.requestAnimationFrame(() => document.getElementById('main-content')?.focus());
       }
     }
   }, []);
@@ -147,8 +190,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Persist workspace state whenever it changes
   useEffect(() => {
-    saveWorkspaceState(workspace);
+    if (!saveWorkspaceState(workspace)) setWorkspaceError('Changes are held in this tab. Browser storage is unavailable or full. Export your workspace before leaving.');
   }, [workspace]);
+
+  useEffect(() => { document.documentElement.lang = workspace.language; }, [workspace.language]);
 
   const activeHousehold = useMemo(() => {
     return (
@@ -157,50 +202,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   }, [workspace.households, workspace.activeHouseholdId]);
 
-  const lowerPollutionWindows = useMemo(
-    () => findLowerPollutionWindows(airQuality.hourly, 2, 3),
-    [airQuality.hourly],
-  );
-
-  // Deterministic RoutineShift across ALL households (single source of truth for ImpactLedger)
-  const allRoutineTraces = useMemo(() => {
-    return workspace.households.flatMap((hh) =>
-      optimiseHouseholdRoutine(hh, airQuality.hourly, workspace.routineDecisions),
-    );
-  }, [workspace.households, airQuality.hourly, workspace.routineDecisions]);
-
+  const lowerPollutionWindows = environment.windows;
+  const effectivePlan = useMemo(() => buildEffectivePlan(
+    workspace.households, environment.planning, workspace.routineDecisions, workspace.proposalConfirmations,
+    JSON.stringify([coordinateKey(airQuality.location), environment.planningDate]), environment.minimumStart,
+  ), [workspace.households, workspace.routineDecisions, workspace.proposalConfirmations, airQuality.location, environment]);
+  const allRoutineTraces = effectivePlan.routineTraces;
   const activeRoutineTraces = useMemo(
-    () => allRoutineTraces.filter((tr) => tr.householdId === activeHousehold.id),
+    () => allRoutineTraces.filter((trace) => trace.householdId === activeHousehold.id),
     [allRoutineTraces, activeHousehold.id],
   );
 
-  // Deterministic CommunitySync + FairAir across all households
-  const communityOutput = useMemo(
-    () =>
-      generateCommunityProposals(
-        workspace.households,
-        airQuality.hourly,
-        workspace.proposalConfirmations,
-      ),
-    [workspace.households, airQuality.hourly, workspace.proposalConfirmations],
-  );
-
-  // Current hour PM2.5 for IndoorShield context
-  const currentHourIndex = Math.min(
-    Math.max(0, new Date().getHours()),
-    Math.max(0, airQuality.hourly.length - 1),
-  );
-  const currentPm25 = airQuality.hourly[currentHourIndex]?.pm25 ?? airQuality.hourly[8]?.pm25 ?? null;
-
+  const currentPm25 = environment.current?.pm25 ?? null;
   const indoorRecommendations = useMemo(
-    () => selectIndoorRecommendations(activeHousehold, currentPm25),
-    [activeHousehold, currentPm25],
+    () => selectIndoorRecommendations(activeHousehold, currentPm25, { forecastWindows: environment.windows }),
+    [activeHousehold, currentPm25, environment.windows],
   );
 
-  const impactLedger = useMemo(
-    () => buildImpactLedger(workspace.households, allRoutineTraces, communityOutput.proposals),
-    [workspace.households, allRoutineTraces, communityOutput.proposals],
-  );
+  const impactLedger = useMemo(() => buildImpactLedger(effectivePlan), [effectivePlan]);
 
   const setLanguage = useCallback((language: AppLanguage) => {
     setWorkspace((prev) => ({ ...prev, language, updatedAt: new Date().toISOString() }));
@@ -210,112 +229,94 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setWorkspace((prev) => ({ ...prev, activeHouseholdId: id }));
   }, []);
 
-  const completeOnboarding = useCallback((loadDemo = true) => {
-    setWorkspace((prev) => {
-      if (!loadDemo) {
-        return { ...prev, onboardingCompleted: true, updatedAt: new Date().toISOString() };
-      }
-      const preset = DEMO_SCENARIOS[0];
-      return {
-        ...prev,
-        onboardingCompleted: true,
-        activeScenarioId: preset.id,
-        activeHouseholdId: preset.households[0].id,
-        households: structuredClone(preset.households),
-        routineDecisions: {},
-        proposalConfirmations: {},
-        updatedAt: new Date().toISOString(),
-      };
-    });
-    if (loadDemo) {
-      setAirQuality(DEMO_SCENARIOS[0].forecast);
-      setAirQualityError(null);
-    }
-  }, []);
+  const switchForecast = useCallback((next: AirQualitySnapshot) => {
+    forecastGate.cancel();
+    setAirQuality(next);
+    setNow(Date.now());
+    setAirQualityLoading(false);
+    setAirQualityError(null);
+  }, [forecastGate]);
 
   const loadDemoScenario = useCallback((scenarioId?: string) => {
     const preset = getDemoScenarioById(scenarioId ?? DEMO_SCENARIOS[0].id);
-    setWorkspace((prev) => ({
-      ...prev,
-      onboardingCompleted: true,
-      activeScenarioId: preset.id,
-      activeHouseholdId: preset.households[0].id,
-      households: structuredClone(preset.households),
-      routineDecisions: {},
-      proposalConfirmations: {},
-      updatedAt: new Date().toISOString(),
-    }));
-    setAirQuality(preset.forecast);
-    setAirQualityError(null);
-  }, []);
+    if (setWorkspace((prev) => ({
+      ...prev, onboardingCompleted: true, activeScenarioId: preset.id,
+      forecastSelection: { kind: 'demo', scenarioId: preset.id },
+      activeHouseholdId: preset.households[0].id, households: structuredClone(preset.households),
+      routineDecisions: {}, proposalConfirmations: {}, updatedAt: new Date().toISOString(),
+    }))) switchForecast(preset.forecast);
+  }, [setWorkspace, switchForecast]);
+
+  const completeOnboarding = useCallback((loadDemo = true) => {
+    if (loadDemo) return loadDemoScenario();
+    const household = createPersonalHousehold(crypto.randomUUID());
+    const selection = { kind: 'personal' } as const;
+    if (setWorkspace((prev) => ({
+      ...prev, onboardingCompleted: true, activeHouseholdId: household.id, households: [household],
+      forecastSelection: selection, routineDecisions: {}, proposalConfirmations: {}, updatedAt: new Date().toISOString(),
+    }))) switchForecast(forecastForWorkspace(workspaceRef.current));
+  }, [loadDemoScenario, setWorkspace, switchForecast]);
 
   const selectLiveLocation = useCallback(async (location: GeoLocation) => {
-    forecastAbortRef.current?.abort();
-    const controller = new AbortController();
-    forecastAbortRef.current = controller;
-
+    const request = forecastGate.begin();
+    const fallback = loadCachedAirQualitySnapshot(location);
+    setWorkspace((prev) => ({
+      ...prev, forecastSelection: { kind: 'live', location },
+      households: prev.households.map((household) => ({ ...household, city: location.name.slice(0, 80) })),
+      updatedAt: new Date().toISOString(),
+    }));
+    setAirQuality(fallback ?? unavailableForecast(location, 'Loading the requested location.'));
     setAirQualityLoading(true);
     setAirQualityError(null);
     try {
-      const snapshot = await fetchAirQualityApi(location, controller.signal);
-      setAirQuality(snapshot);
-      saveCachedAirQualitySnapshot(snapshot);
-      setWorkspace((prev) => ({
-        ...prev,
-        households: prev.households.map((hh) => ({ ...hh, city: location.name })),
-        updatedAt: new Date().toISOString(),
-      }));
+      const result = await fetchAirQualityApi(location, request.signal);
+      if (!forecastGate.isCurrent(request)) return;
+      if (coordinateKey(result.location) !== coordinateKey(location)) throw new Error('Forecast location mismatch.');
+      setAirQuality(result);
+      setNow(Date.now());
+      saveCachedAirQualitySnapshot(result);
     } catch (err) {
-      if (err instanceof Error && err.message.includes('cancelled')) {
-        return;
-      }
-      const cached = loadCachedAirQualitySnapshot();
-      const message =
-        err instanceof Error ? err.message : 'Unable to fetch live environmental forecast.';
+      if (!forecastGate.isCurrent(request)) return;
+      const message = err instanceof Error ? err.message : 'Unable to load the forecast.';
       setAirQualityError(message);
-      if (cached) {
-        setAirQuality(cached);
-      } else {
-        setAirQuality((prev) => ({
-          ...prev,
-          location,
-          dataState: 'unavailable',
-          isStale: true,
-          notice: `Live forecast unavailable (${message}). Switch to Synthetic Demo Forecast or retry when online.`,
-          hourly: [],
-        }));
-      }
+      setAirQuality(fallback ?? unavailableForecast(location, message));
     } finally {
-      setAirQualityLoading(false);
+      if (forecastGate.isCurrent(request)) setAirQualityLoading(false);
     }
-  }, []);
+  }, [forecastGate, setWorkspace]);
 
   const useSyntheticForecast = useCallback(() => {
     const preset = getDemoScenarioById(workspace.activeScenarioId);
-    setAirQuality(preset.forecast);
-    setAirQualityError(null);
-  }, [workspace.activeScenarioId]);
+    if (setWorkspace((prev) => ({ ...prev, forecastSelection: { kind: 'demo', scenarioId: preset.id } }))) {
+      switchForecast(preset.forecast);
+    }
+  }, [setWorkspace, switchForecast, workspace.activeScenarioId]);
 
-  const updateHousehold = useCallback((updated: HouseholdProfile) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      households: prev.households.map((hh) => (hh.id === updated.id ? updated : hh)),
-      updatedAt: new Date().toISOString(),
-    }));
-  }, []);
+  const updateHousehold = useCallback((updated: HouseholdProfile) => setWorkspace((prev) => ({
+    ...prev, households: prev.households.map((household) => household.id === updated.id ? updated : household),
+    updatedAt: new Date().toISOString(),
+  })), [setWorkspace]);
 
-  const addHouseholdActivity = useCallback((householdId: string, activity: ActivityItem) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      households: prev.households.map((hh) =>
-        hh.id === householdId ? { ...hh, activities: [...hh.activities, activity] } : hh,
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
-  }, []);
+  const addHousehold = useCallback(() => setWorkspace((prev) => {
+    const household = createPersonalHousehold(crypto.randomUUID(), `Household ${prev.households.length + 1}`);
+    household.city = prev.households[0].city;
+    return { ...prev, households: [...prev.households, household], activeHouseholdId: household.id, updatedAt: new Date().toISOString() };
+  }), [setWorkspace]);
+
+  const deleteHousehold = useCallback((id: string) => setWorkspace((prev) => {
+    const households = prev.households.filter((household) => household.id !== id);
+    return { ...prev, households, activeHouseholdId: prev.activeHouseholdId === id ? households[0]?.id ?? '' : prev.activeHouseholdId,
+      updatedAt: new Date().toISOString() };
+  }), [setWorkspace]);
+
+  const addHouseholdActivity = useCallback((householdId: string, activity: ActivityItem) => setWorkspace((prev) => ({
+    ...prev, households: prev.households.map((household) => household.id === householdId
+      ? { ...household, activities: [...household.activities, activity] } : household),
+    updatedAt: new Date().toISOString(),
+  })), [setWorkspace]);
 
   const updateHouseholdActivity = useCallback((householdId: string, activity: ActivityItem) => {
-    setWorkspace((prev) => ({
+    return setWorkspace((prev) => ({
       ...prev,
       households: prev.households.map((hh) =>
         hh.id === householdId
@@ -327,7 +328,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ),
       updatedAt: new Date().toISOString(),
     }));
-  }, []);
+  }, [setWorkspace]);
 
   const deleteHouseholdActivity = useCallback((householdId: string, activityId: string) => {
     setWorkspace((prev) => ({
@@ -341,112 +342,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   }, []);
 
-  const applyExtractedConstraintPatch = useCallback(
-    (householdId: string, patch: ExtractedConstraintPatch) => {
-      setWorkspace((prev) => ({
-        ...prev,
-        households: prev.households.map((hh) => {
-          if (hh.id !== householdId) return hh;
-          const nextEquipment = {
-            ...hh.equipment,
-            hasHepaPurifier:
-              patch.hasHepaPurifier !== null
-                ? patch.hasHepaPurifier
-                : hh.equipment.hasHepaPurifier,
-            usesIncenseOrDhoop:
-              patch.usesIncenseOrDhoop !== null
-                ? patch.usesIncenseOrDhoop
-                : hh.equipment.usesIncenseOrDhoop,
-          };
-          const nextCommunity = {
-            ...hh.communityPrefs,
-            voluntaryParticipation:
-              patch.voluntaryParticipation !== null
-                ? patch.voluntaryParticipation
-                : hh.communityPrefs.voluntaryParticipation,
-            maxAdditionalTimeMinutes:
-              patch.maxAdditionalTimeMinutes !== null
-                ? patch.maxAdditionalTimeMinutes
-                : hh.communityPrefs.maxAdditionalTimeMinutes,
-            maxAdditionalExposureUgH:
-              patch.maxAdditionalExposureUgH !== null
-                ? patch.maxAdditionalExposureUgH
-                : hh.communityPrefs.maxAdditionalExposureUgH,
-          };
-          const nextActivities = hh.activities.map((act) => {
-            const matchedUpdate = patch.activityUpdates.find((upd) => {
-              const needle = upd.matchTitleOrCategory.toLowerCase();
-              return (
-                act.category.toLowerCase().includes(needle) ||
-                act.title.toLowerCase().includes(needle)
-              );
-            });
-            if (!matchedUpdate) return act;
-            return {
-              ...act,
-              isFixed: matchedUpdate.isFixed !== null ? matchedUpdate.isFixed : act.isFixed,
-              windowStartMinute:
-                matchedUpdate.windowStartMinute !== null
-                  ? matchedUpdate.windowStartMinute
-                  : act.windowStartMinute,
-              windowEndMinute:
-                matchedUpdate.windowEndMinute !== null
-                  ? matchedUpdate.windowEndMinute
-                  : act.windowEndMinute,
-              transportMode:
-                matchedUpdate.transportMode !== null
-                  ? matchedUpdate.transportMode
-                  : act.transportMode,
-            };
-          });
-          return {
-            ...hh,
-            budgetCategory: patch.budgetCategory ?? hh.budgetCategory,
-            equipment: nextEquipment,
-            communityPrefs: nextCommunity,
-            activities: nextActivities,
-          };
-        }),
-        updatedAt: new Date().toISOString(),
-      }));
-    },
-    [],
-  );
+  const applyConstraintReview = useCallback((review: ConstraintReview, allowSensitive: boolean) => {
+    const current = workspaceRef.current;
+    const household = current.households.find((entry) => entry.id === current.activeHouseholdId);
+    if (!review.updated || !canApplyReview(household, review, allowSensitive)) {
+      setWorkspaceError('This review is out of date or needs explicit approval. Run extraction again for the selected household.');
+      return false;
+    }
+    return updateHousehold(review.updated);
+  }, [updateHousehold]);
 
-  const setRoutineDecision = useCallback((activityId: string, decision: UserDecisionState) => {
+  const canConfirmForecast = useCallback(() => {
+    const current = getEnvironmentalContext(snapshot);
+    if (current.stale || current.planningDate !== environment.planningDate) {
+      setNow(Date.now());
+      return false;
+    }
+    return true;
+  }, [environment.planningDate, snapshot]);
+
+  const setRoutineDecision = useCallback((revision: string, decision: UserDecisionState) => {
+    if (decision === 'accepted' && !canConfirmForecast()) return;
+    if (!effectivePlan.routineTraces.some((trace) => trace.revision === revision && !trace.confirmationBlocked)) return;
     setWorkspace((prev) => ({
       ...prev,
       routineDecisions: {
         ...prev.routineDecisions,
-        [activityId]: decision,
+        [revision]: decision,
       },
       updatedAt: new Date().toISOString(),
     }));
-  }, []);
+  }, [canConfirmForecast, effectivePlan.routineTraces, setWorkspace]);
 
   const setProposalConfirmation = useCallback(
-    (proposalId: string, state: ProposalConfirmationState) => {
+    (revision: string, state: ProposalConfirmationState) => {
+      if (state === 'confirmed_locally' && !canConfirmForecast()) return;
+      if (!effectivePlan.proposals.some((proposal) => proposal.revision === revision && proposal.status === 'accepted_eligible')) return;
       setWorkspace((prev) => ({
         ...prev,
         proposalConfirmations: {
           ...prev.proposalConfirmations,
-          [proposalId]: state,
+          [revision]: state,
         },
         updatedAt: new Date().toISOString(),
       }));
     },
-    [],
+    [canConfirmForecast, effectivePlan.proposals, setWorkspace],
   );
 
   const saveCurrentPlanSnapshot = useCallback((name: string) => {
     const trimmed = name.trim().slice(0, 80);
-    if (!trimmed) return;
-    setWorkspace((prev) => {
+    if (!trimmed) return false;
+    return setWorkspace((prev) => {
       const record: SavedPlanRecord = {
-        id: `plan-${Date.now()}`,
+        id: crypto.randomUUID(),
         name: trimmed,
         createdAt: new Date().toISOString(),
-        scenarioLabel: getDemoScenarioById(prev.activeScenarioId).name,
+        scenarioLabel: airQuality.location.name.slice(0, 100),
+        activeHouseholdId: prev.activeHouseholdId, forecastSelection: prev.forecastSelection,
+        forecast: snapshot, methodology: PLAN_METHODOLOGY, plannedAt: environmentClock, forecastRevision: effectivePlan.forecastRevision,
         city: prev.households[0]?.city ?? 'New Delhi',
         households: structuredClone(prev.households),
         routineDecisions: { ...prev.routineDecisions },
@@ -458,22 +412,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatedAt: new Date().toISOString(),
       };
     });
-  }, []);
+  }, [airQuality.location.name, effectivePlan.forecastRevision, environmentClock, setWorkspace, snapshot]);
 
   const loadSavedPlanSnapshot = useCallback((planId: string) => {
-    setWorkspace((prev) => {
-      const found = prev.savedPlans.find((p) => p.id === planId);
-      if (!found) return prev;
-      return {
-        ...prev,
-        activeHouseholdId: found.households[0]?.id ?? prev.activeHouseholdId,
-        households: structuredClone(found.households),
-        routineDecisions: { ...found.routineDecisions },
-        proposalConfirmations: { ...found.proposalConfirmations },
-        updatedAt: new Date().toISOString(),
-      };
-    });
-  }, []);
+    const found = workspaceRef.current.savedPlans.find((plan) => plan.id === planId);
+    if (!found) return;
+    const restored = setWorkspace((prev) => ({
+      ...prev, activeHouseholdId: found.activeHouseholdId ?? found.households[0].id,
+      households: structuredClone(found.households), forecastSelection: found.forecastSelection,
+      routineDecisions: { ...found.routineDecisions }, proposalConfirmations: { ...found.proposalConfirmations },
+      updatedAt: new Date().toISOString(),
+    }));
+    if (restored) {
+      const archive = found.forecast;
+      switchForecast(archive ? { ...archive, dataState: archive.dataState === 'live' ? 'cached' : archive.dataState } :
+        forecastForWorkspace(workspaceRef.current));
+    }
+  }, [setWorkspace, switchForecast]);
 
   const deleteSavedPlanSnapshot = useCallback((planId: string) => {
     setWorkspace((prev) => ({
@@ -484,22 +439,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const importWorkspaceState = useCallback((next: WorkspaceStateV1) => {
-    setWorkspace({
-      ...next,
-      onboardingCompleted: true,
-      updatedAt: new Date().toISOString(),
-    });
-    const preset = getDemoScenarioById(next.activeScenarioId);
-    setAirQuality(preset.forecast);
-  }, []);
+    const saved = setWorkspace({ ...next, onboardingCompleted: true, updatedAt: new Date().toISOString() });
+    if (saved) switchForecast(forecastForWorkspace(next));
+    return saved;
+  }, [setWorkspace, switchForecast]);
 
   const resetAllLocalData = useCallback(() => {
+    forecastGate.cancel();
     clearAllLocalWorkspaceData();
-    const fresh = { ...createDefaultWorkspaceState(), onboardingCompleted: true };
-    setWorkspace(fresh);
-    setAirQuality(DEMO_SCENARIOS[0].forecast);
-    setAirQualityError(null);
-  }, []);
+    const fresh = createDefaultWorkspaceState();
+    if (setWorkspace(fresh)) switchForecast(forecastForWorkspace(fresh));
+  }, [forecastGate, setWorkspace, switchForecast]);
 
   const value: AppContextValue = {
     activeView,
@@ -511,13 +461,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveHouseholdId,
     airQuality,
     airQualityLoading,
+    environment,
+    workspaceError,
     airQualityError,
     corruptionNotice,
     dismissCorruptionNotice: () => setCorruptionNotice(null),
     lowerPollutionWindows,
     activeRoutineTraces,
     allRoutineTraces,
-    communityProposals: communityOutput.proposals,
+    communityProposals: effectivePlan.proposals,
+    effectivePlan,
     indoorRecommendations,
     impactLedger,
     completeOnboarding,
@@ -525,10 +478,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     selectLiveLocation,
     useSyntheticForecast,
     updateHousehold,
+    addHousehold,
+    deleteHousehold,
     addHouseholdActivity,
     updateHouseholdActivity,
     deleteHouseholdActivity,
-    applyExtractedConstraintPatch,
+    applyConstraintReview,
     setRoutineDecision,
     setProposalConfirmation,
     saveCurrentPlanSnapshot,

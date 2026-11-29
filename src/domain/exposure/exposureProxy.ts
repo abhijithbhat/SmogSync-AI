@@ -28,6 +28,22 @@ export function formatMinuteOfDay(minute: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+// Canonical civil slots. Repeated DST hours have multiple observations and are withheld
+// from wall-clock plans, which have no offset field to disambiguate them.
+const forecastIndexes = new WeakMap<readonly HourlyForecastPoint[], Map<number, number>>();
+function pointAt(hourly: readonly HourlyForecastPoint[], slot: number): HourlyForecastPoint | undefined {
+  let index = forecastIndexes.get(hourly);
+  if (!index) {
+    index = new Map();
+    hourly.forEach((point, i) => {
+      const key = point.dayOffset * 24 + point.hourOfDay;
+      index!.set(key, index!.has(key) ? -1 : i);
+    });
+    forecastIndexes.set(hourly, index);
+  }
+  return hourly[index.get(slot) ?? -1];
+}
+
 /**
  * Computes the deterministic outdoor concentration-time exposure proxy:
  *   E = sum_h (PM2.5_h * overlap_hours_h)   [units: µg·h/m³]
@@ -46,7 +62,7 @@ export function calculateExposureProxy(
 
   const endMinute = startMinute + durationMinutes;
   const firstHourIdx = Math.floor(startMinute / 60);
-  const lastHourIdx = Math.floor((endMinute - 1) / 60);
+  const lastHourIdx = Math.ceil(endMinute / 60) - 1;
 
   let totalExposure = 0;
   let totalHours = 0;
@@ -58,7 +74,7 @@ export function calculateExposureProxy(
     const overlapMinutes = Math.min(endMinute, hourEnd) - Math.max(startMinute, hourStart);
     if (overlapMinutes <= 0) continue;
 
-    const point = hourly[hourIdx];
+    const point = pointAt(hourly, hourIdx);
     if (!point || point.pm25 === null || !Number.isFinite(point.pm25)) {
       missingHourIndices.push(hourIdx);
       continue;
@@ -96,17 +112,18 @@ export function findLowerPollutionWindows(
   hourly: readonly HourlyForecastPoint[],
   windowHours = 2,
   maxWindows = 3,
+  earliestHour = 0,
 ): LowerPollutionWindow[] {
-  const dayHorizon = hourly.slice(0, 24);
-  if (dayHorizon.length < windowHours) return [];
+  if (windowHours < 1 || hourly.length < windowHours) return [];
 
   const candidates: LowerPollutionWindow[] = [];
-  for (let start = 0; start <= dayHorizon.length - windowHours; start++) {
-    const slice = dayHorizon.slice(start, start + windowHours);
-    if (slice.some((p) => p.pm25 === null || !Number.isFinite(p.pm25))) {
-      continue;
+  for (let start = Math.max(0, earliestHour); start <= 24 - windowHours; start++) {
+    const values: number[] = [];
+    for (let hour = start; hour < start + windowHours; hour++) {
+      const value = pointAt(hourly, hour)?.pm25;
+      if (value !== undefined && value !== null && Number.isFinite(value)) values.push(value);
     }
-    const values = slice.map((p) => p.pm25 as number);
+    if (values.length !== windowHours) continue;
     const meanPm25 = round2(values.reduce((a, b) => a + b, 0) / values.length);
     const minPm25 = round2(Math.min(...values));
     const maxPm25 = round2(Math.max(...values));

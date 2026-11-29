@@ -1,5 +1,4 @@
 import type {
-  ActivityItem,
   HouseholdProfile,
   HourlyForecastPoint,
   RoutineDecisionTrace,
@@ -11,25 +10,12 @@ import {
   round2,
 } from '../exposure/exposureProxy';
 
+import { activityInterval, overlaps } from '../plan/schedule';
+import { activityRevisionInput, forecastRevision, planRevision } from '../plan/revision';
+
 export const ROUTINE_STEP_MINUTES = 15;
 export const MIN_BENEFICIAL_EXPOSURE_REDUCTION_UGH = 1.0;
 export const SEVERE_PM25_EXERTION_THRESHOLD = 100;
-
-interface OccupiedInterval {
-  activityId: string;
-  start: number;
-  end: number;
-}
-
-function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
-  return aStart < bEnd && bStart < aEnd;
-}
-
-function buildOccupiedBlock(activity: ActivityItem, startMinute: number): OccupiedInterval {
-  const start = Math.max(0, startMinute - activity.travelBufferMinutes);
-  const end = startMinute + activity.durationMinutes + activity.travelBufferMinutes;
-  return { activityId: activity.id, start, end };
-}
 
 /**
  * Deterministic constraint-aware household routine optimiser (Module 3 — RoutineShift).
@@ -48,24 +34,24 @@ export function optimiseHouseholdRoutine(
   household: HouseholdProfile,
   hourly: readonly HourlyForecastPoint[],
   userDecisions: Readonly<Record<string, UserDecisionState>> = {},
+  forecastId = forecastRevision(hourly),
+  minimumStart = 0,
 ): RoutineDecisionTrace[] {
   const sortedActivities = [...household.activities].sort(
     (a, b) => Number(b.isFixed) - Number(a.isFixed) || a.startMinute - b.startMinute || a.id.localeCompare(b.id),
   );
 
-  // Reserve all fixed commitments first so flexible activities can never collide with them.
-  const occupied: OccupiedInterval[] = sortedActivities
-    .filter((a) => a.isFixed)
-    .map((a) => buildOccupiedBlock(a, a.startMinute));
+  // Keep all baselines available. Any subset of proposed shifts must remain compatible.
+  const constraints = planRevision(sortedActivities.map(activityRevisionInput));
+  const occupied = sortedActivities.map((activity) => activityInterval(activity));
 
   const traces: RoutineDecisionTrace[] = [];
 
   for (const activity of sortedActivities) {
-    const decisionState = userDecisions[activity.id] ?? 'pending';
+    const decisionState = 'pending' as const;
     const constraintsChecked: string[] = [];
 
     if (activity.environment === 'indoor') {
-      occupied.push(buildOccupiedBlock(activity, activity.startMinute));
       traces.push({
         activityId: activity.id,
         householdId: household.id,
@@ -135,7 +121,6 @@ export function optimiseHouseholdRoutine(
     }
 
     if (!baselineExposure.valid || baselineExposure.exposureUgH === null) {
-      occupied.push(buildOccupiedBlock(activity, activity.startMinute));
       constraintsChecked.push('Forecast coverage check failed (missing hourly PM2.5)');
       traces.push({
         activityId: activity.id,
@@ -175,18 +160,14 @@ export function optimiseHouseholdRoutine(
     let bestAvgPm25 = baselineExposure.averagePm25 ?? 0;
     let rejectedCount = 0;
 
-    if (latestValidStart >= activity.windowStartMinute) {
+    if (activity.startMinute >= minimumStart && latestValidStart >= activity.windowStartMinute) {
       for (
-        let candStart = activity.windowStartMinute;
+        let candStart = activity.windowStartMinute + Math.max(0, Math.ceil((minimumStart - activity.windowStartMinute) / ROUTINE_STEP_MINUTES)) * ROUTINE_STEP_MINUTES;
         candStart <= latestValidStart;
         candStart += ROUTINE_STEP_MINUTES
       ) {
-        const candBlock = buildOccupiedBlock(activity, candStart);
-        const hasConflict = occupied.some(
-          (occ) =>
-            occ.activityId !== activity.id &&
-            intervalsOverlap(candBlock.start, candBlock.end, occ.start, occ.end),
-        );
+        const candBlock = activityInterval(activity, candStart);
+        const hasConflict = occupied.some((reserved) => overlaps(candBlock, reserved));
         if (hasConflict) {
           rejectedCount++;
           continue;
@@ -228,12 +209,13 @@ export function optimiseHouseholdRoutine(
     const finalDelta = meaningfulImprovement ? rawDelta : 0;
     const shiftMinutes = finalStart - activity.startMinute;
 
-    // Reserve the effective start time (if user explicitly rejected, reserve baseline)
-    const effectiveStart = decisionState === 'rejected' ? activity.startMinute : finalStart;
-    occupied.push(buildOccupiedBlock(activity, effectiveStart));
+    const revision = meaningfulImprovement
+      ? planRevision([forecastId, constraints, activity.id, finalStart, baselineExposure.exposureUgH, finalExposure])
+      : undefined;
+    if (revision) occupied.push(activityInterval(activity, finalStart));
 
     const updatedExertionAdvisory =
-      activity.isExertionOutdoor && bestAvgPm25 >= SEVERE_PM25_EXERTION_THRESHOLD
+      activity.isExertionOutdoor && (meaningfulImprovement ? bestAvgPm25 : (baselineExposure.averagePm25 ?? 0)) >= SEVERE_PM25_EXERTION_THRESHOLD
         ? `Even at the relatively lower-pollution slot (${formatMinuteOfDay(finalStart)}, ~${bestAvgPm25} µg/m³ avg), modelled PM2.5 remains elevated. Avoid strenuous outdoor exertion and consider indoor exercise.`
         : exertionAdvisory;
 
@@ -275,7 +257,8 @@ export function optimiseHouseholdRoutine(
       reason,
       rejectedAlternativesCount: rejectedCount,
       exertionAdvisory: updatedExertionAdvisory,
-      userDecision: decisionState,
+      revision,
+      userDecision: revision ? userDecisions[revision] ?? decisionState : decisionState,
     });
   }
 

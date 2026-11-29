@@ -3,6 +3,7 @@ node_modules/
 
 # Production build outputs
 dist/
+dev-dist/
 build/
 .vercel/
 

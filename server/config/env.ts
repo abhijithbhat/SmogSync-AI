@@ -2,8 +2,10 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 
 export interface ServerConfig {
   port: number;
+  host: string;
   nodeEnv: string;
-  geminiApiKey: string | null;
+  externalAiProcessing: 'disabled';
+  rejectedAiConfiguration: boolean;
   geminiModel: string;
   /**
    * Explicit cross-origin allowlist parsed from ALLOWED_ORIGIN (comma-separated).
@@ -12,7 +14,6 @@ export interface ServerConfig {
    */
   allowedOrigins: readonly string[];
   wildcardOriginRejected: boolean;
-  appUrl: string | null;
   upstreamTimeoutMs: number;
   aiTimeoutMs: number;
   airQualityCacheTtlMs: number;
@@ -60,29 +61,7 @@ export function parseAllowedOrigins(rawValue?: string): {
   return { origins: Array.from(seen), wildcardRejected };
 }
 
-function parseOptionalUrl(rawValue?: string): string | null {
-  const trimmed = rawValue?.trim() ?? '';
-  if (!trimmed || trimmed === 'MY_APP_URL' || trimmed === 'YOUR_APP_URL') {
-    return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const rawKey = env.GEMINI_API_KEY?.trim() ?? '';
-  const isPlaceholder =
-    rawKey.length === 0 ||
-    rawKey === 'MY_GEMINI_API_KEY' ||
-    rawKey === 'YOUR_GEMINI_API_KEY';
-
   const requestedModel = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const safeModel = PROHIBITED_MODELS.has(requestedModel)
     ? DEFAULT_GEMINI_MODEL
@@ -94,12 +73,13 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
 
   return {
     port: Number.isFinite(portNum) && portNum > 0 && portNum < 65536 ? portNum : 3000,
+    host: env.HOST?.trim() || '0.0.0.0',
     nodeEnv: env.NODE_ENV?.trim() || 'development',
-    geminiApiKey: isPlaceholder ? null : rawKey,
+    externalAiProcessing: 'disabled',
+    rejectedAiConfiguration: Boolean(env.EXTERNAL_AI_PROCESSING && env.EXTERNAL_AI_PROCESSING !== 'disabled'),
     geminiModel: safeModel,
     allowedOrigins,
     wildcardOriginRejected,
-    appUrl: parseOptionalUrl(env.APP_URL),
     upstreamTimeoutMs: 8_000,
     aiTimeoutMs: 8_000,
     airQualityCacheTtlMs: 15 * 60 * 1000, // 15 minutes fresh TTL

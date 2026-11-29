@@ -24,35 +24,34 @@ async function startServer(): Promise<void> {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const indexPath = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexPath)) throw Error('BUILD_MISSING');
+    const appPaths = new Set(['/', '/dashboard', '/household', '/routine', '/community', '/indoor', '/impact', '/assistant', '/about']);
     app.use(express.static(distDir));
     app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/')) {
-        next();
-        return;
-      }
-      if (fs.existsSync(indexPath)) {
-        res.sendFile(indexPath);
-      } else {
-        res.status(503).send('Production build not found. Run npm run build first.');
-      }
+      const pathname = req.path.replace(/\/$/, '') || '/';
+      if (!appPaths.has(pathname)) return next();
+      res.sendFile(indexPath);
     });
   }
 
-  app.listen(config.port, '0.0.0.0', () => {
+  const server = app.listen(config.port, config.host, () => {
     logStructured('info', 'server_started', {
       port: config.port,
       nodeEnv: config.nodeEnv,
-      aiConfigured: Boolean(config.geminiApiKey),
-      aiModel: config.geminiModel,
+      externalAiProcessing: config.externalAiProcessing,
       corsMode: config.allowedOrigins.length > 0 ? 'explicit_allowlist' : 'same_origin_default',
       explicitAllowedOriginCount: config.allowedOrigins.length,
     });
   });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    logStructured('error', 'server_listen_failed', { code: err.code ?? 'LISTEN_FAILED' });
+    process.exitCode = 1;
+  });
 }
 
-startServer().catch((err) => {
+startServer().catch(() => {
   logStructured('error', 'server_boot_failed', {
-    message: err instanceof Error ? err.message : 'Unknown error',
+    code: 'BOOT_FAILED',
   });
   process.exit(1);
 });

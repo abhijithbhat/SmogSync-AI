@@ -25,22 +25,21 @@ export function logStructured(
   }
 }
 
-function isSameOriginRequest(requestOrigin: string, hostHeader: string | undefined): boolean {
-  if (!hostHeader) return false;
-  try {
-    const parsed = new URL(requestOrigin);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    return parsed.host.toLowerCase() === hostHeader.toLowerCase();
-  } catch {
-    return false;
-  }
+function isSameOriginRequest(origin: string, req: Request): boolean {
+  const host = req.headers.host;
+  if (!host) return false;
+  // req.protocol uses the direct connection unless the operator explicitly trusts a proxy.
+  return origin === `${req.protocol}://${host}`;
 }
 
-export function securityHeadersMiddleware(allowedOrigins: readonly string[] = []) {
+export const CONTENT_SECURITY_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
+export function securityHeadersMiddleware(allowedOrigins: readonly string[] = [], production = false) {
   const allowlist = new Set(allowedOrigins.filter((origin) => origin !== '*' && !origin.includes('*')));
 
   return (req: Request, res: Response, next: NextFunction): void => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (production) res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
@@ -53,7 +52,7 @@ export function securityHeadersMiddleware(allowedOrigins: readonly string[] = []
 
     if (requestOrigin.length > 0) {
       const isExplicitlyAllowed = allowlist.has(requestOrigin);
-      const isSameOrigin = isSameOriginRequest(requestOrigin, req.headers.host);
+      const isSameOrigin = isSameOriginRequest(requestOrigin, req);
 
       if (isExplicitlyAllowed) {
         // Explicit cross-origin allowlist match (never wildcard '*')
@@ -93,6 +92,8 @@ export interface RateLimitOptions {
   windowMs: number;
   maxRequests: number;
   bucketName: string;
+  maxTotalRequests: number;
+  maxConcurrent: number;
 }
 
 /**
@@ -102,16 +103,13 @@ export interface RateLimitOptions {
 export function createRateLimiter(options: RateLimitOptions) {
   const buckets = new Map<string, number[]>();
   const maxTrackedClients = 2000;
+  let total: number[] = [];
+  let concurrent = 0;
 
   return (req: Request, res: Response, next: NextFunction): void => {
     const now = Date.now();
-    const rawIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : undefined) ??
-      req.socket.remoteAddress ??
-      'unknown';
-
+    const rawIp = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    total = total.filter((timestamp) => now - timestamp < options.windowMs);
     if (!buckets.has(rawIp) && buckets.size >= maxTrackedClients) {
       const firstKey = buckets.keys().next().value;
       if (firstKey !== undefined) buckets.delete(firstKey);
@@ -121,15 +119,14 @@ export function createRateLimiter(options: RateLimitOptions) {
       (ts) => now - ts < options.windowMs,
     );
 
-    if (timestamps.length >= options.maxRequests) {
+    if (timestamps.length >= options.maxRequests || total.length >= options.maxTotalRequests || concurrent >= options.maxConcurrent) {
       const retryAfterSec = Math.max(
         1,
-        Math.ceil((options.windowMs - (now - timestamps[0])) / 1000),
+        Math.ceil((options.windowMs - (now - (timestamps[0] ?? total[0] ?? now - options.windowMs))) / 1000),
       );
       res.setHeader('Retry-After', String(retryAfterSec));
       logStructured('warn', 'rate_limit_exceeded', {
         bucket: options.bucketName,
-        path: req.path,
         retryAfterSec,
       });
       res.status(429).json({
@@ -140,6 +137,9 @@ export function createRateLimiter(options: RateLimitOptions) {
       return;
     }
 
+    total.push(now);
+    concurrent++;
+    res.once('close', () => { concurrent--; });
     timestamps.push(now);
     buckets.set(rawIp, timestamps);
     next();

@@ -9,6 +9,7 @@ import { optimiseHouseholdRoutine } from '../../src/domain/scheduling/routineShi
 import { evaluateFairAir } from '../../src/domain/fairness/fairAir';
 import { generateCommunityProposals } from '../../src/domain/matching/communitySync';
 import { selectIndoorRecommendations } from '../../src/domain/recommendations/indoorShield';
+import { buildEffectivePlan } from '../../src/domain/plan/effectivePlan';
 import { buildImpactLedger } from '../../src/domain/impact/impactLedger';
 import {
   generateImpactCsvReport,
@@ -267,11 +268,7 @@ test('IndoorShield prioritizes zero-budget source control and existing resources
 
 test('ImpactLedger handles zero baseline denominators, separates potential vs confirmed, and reconciles CO2 unit conversion', () => {
   const scenario = DEMO_SCENARIOS[0];
-  const traces = scenario.households.flatMap((hh) =>
-    optimiseHouseholdRoutine(hh, scenario.forecast.hourly),
-  );
-  const comm = generateCommunityProposals(scenario.households, scenario.forecast.hourly, {});
-  const ledger = buildImpactLedger(scenario.households, traces, comm.proposals);
+  const ledger = buildImpactLedger(buildEffectivePlan(scenario.households, scenario.forecast.hourly));
 
   // Unconfirmed by default -> confirmed trips avoided must be 0 while potential is 2
   assert.equal(ledger.potential.tripsAvoided, 2);

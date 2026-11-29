@@ -1,17 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { AppProvider, useAppContext } from './app/AppContext';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { AppShell } from './components/layout/AppShell';
 import { ServiceWorkerUpdateToast } from './components/layout/PWAInstallButton';
 import { OnboardingModal } from './features/onboarding/OnboardingModal';
-import { DashboardView } from './features/dashboard/DashboardView';
-import { HouseholdView } from './features/household/HouseholdView';
-import { SmartRoutineView } from './features/routines/SmartRoutineView';
-import { CommunitySyncView } from './features/community/CommunitySyncView';
-import { IndoorShieldView } from './features/indoor/IndoorShieldView';
-import { ImpactLedgerView } from './features/impact/ImpactLedgerView';
-import { SyncMindView } from './features/assistant/SyncMindView';
-import { AboutMethodologyView } from './features/about/AboutMethodologyView';
+const DashboardView = lazy(() => import('./features/dashboard/DashboardView').then((module) => ({ default: module.DashboardView })));
+const HouseholdView = lazy(() => import('./features/household/HouseholdView').then((module) => ({ default: module.HouseholdView })));
+const SmartRoutineView = lazy(() => import('./features/routines/SmartRoutineView').then((module) => ({ default: module.SmartRoutineView })));
+const CommunitySyncView = lazy(() => import('./features/community/CommunitySyncView').then((module) => ({ default: module.CommunitySyncView })));
+const IndoorShieldView = lazy(() => import('./features/indoor/IndoorShieldView').then((module) => ({ default: module.IndoorShieldView })));
+const ImpactLedgerView = lazy(() => import('./features/impact/ImpactLedgerView').then((module) => ({ default: module.ImpactLedgerView })));
+const SyncMindView = lazy(() => import('./features/assistant/SyncMindView').then((module) => ({ default: module.SyncMindView })));
+const AboutMethodologyView = lazy(() => import('./features/about/AboutMethodologyView').then((module) => ({ default: module.AboutMethodologyView })));
 
 const ActiveViewRenderer: React.FC = () => {
   const { activeView } = useAppContext();
@@ -39,6 +39,7 @@ const ActiveViewRenderer: React.FC = () => {
 };
 
 export default function App() {
+  const [offlineReady, setOfflineReady] = useState(false);
   const [swNeedRefresh, setSwNeedRefresh] = useState(false);
   const [swUpdater, setSwUpdater] = useState<(() => Promise<void>) | null>(null);
 
@@ -52,7 +53,7 @@ export default function App() {
             if (active) setSwNeedRefresh(true);
           },
           onOfflineReady() {
-            // App shell cached safely for offline access to saved local plans
+            if (active) setOfflineReady(true);
           },
         });
         setSwUpdater(() => () => updateSW(true));
@@ -70,9 +71,10 @@ export default function App() {
     <ErrorBoundary>
       <AppProvider>
         <AppShell>
-          <ActiveViewRenderer />
+          <Suspense fallback={<p role="status">Loading workspace view…</p>}><ActiveViewRenderer /></Suspense>
         </AppShell>
         <OnboardingModal />
+        <p className="sr-only" role="status">{offlineReady ? 'App shell ready for offline use.' : ''}</p>
         <ServiceWorkerUpdateToast
           needRefresh={swNeedRefresh}
           onUpdate={() => {

@@ -1,0 +1,317 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { chromium } from 'playwright-core';
+
+const require = createRequire(import.meta.url);
+const port = process.env.SMOGSYNC_TEST_PORT ?? '43179';
+const base = `http://127.0.0.1:${port}`;
+let server;
+let browser;
+
+before(async () => {
+  const env = { ...process.env, NODE_ENV: 'production', PORT: port, HOST: '127.0.0.1', EXTERNAL_AI_PROCESSING: 'disabled' };
+  delete env.GEMINI_API_KEY;
+  server = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], { env, stdio: 'ignore' });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (server.exitCode !== null) throw Error('Production server exited before readiness.');
+    const ready = await fetch(`${base}/api/health`).then((response) => response.ok).catch(() => false);
+    if (ready) break;
+    if (attempt === 49) throw Error('Production server readiness timed out.');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined,
+    args: ['--disable-background-networking'] });
+});
+
+after(async () => {
+  await browser?.close();
+  if (server && server.exitCode === null) server.kill('SIGTERM');
+});
+
+async function open(options = {}) {
+  const context = await browser.newContext(options);
+  const page = await context.newPage();
+  return { context, page };
+}
+
+async function checkAxe(page) {
+  await page.evaluate(await import('node:fs/promises').then(({ readFile }) => readFile(require.resolve('axe-core/axe.min.js'), 'utf8')));
+  const violations = await page.evaluate(async () => (await axe.run({
+    runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+  })).violations.map(({ id, nodes }) => ({ id, nodes: nodes.map(({ target }) => target) })));
+  assert.deepEqual(violations, []);
+}
+
+test('production routes, JSON health and API 404, static 404, manifest, and service worker', async () => {
+  for (const route of ['/', '/household', '/routine', '/community', '/indoor', '/impact', '/assistant', '/about']) {
+    const res = await fetch(base + route);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/html/);
+    assert.match(res.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  }
+  const health = await fetch(base + '/api/health');
+  assert.equal((await health.json()).externalAiProcessing, 'disabled');
+  const missingApi = await fetch(base + '/api/unknown');
+  assert.equal(missingApi.status, 404);
+  assert.equal((await missingApi.json()).code, 'NOT_FOUND');
+  const missingAsset = await fetch(base + '/assets/missing.js');
+  assert.equal(missingAsset.status, 404);
+  assert.equal((await fetch(base + '/manifest.webmanifest')).status, 200);
+  assert.equal((await fetch(base + '/sw.js')).status, 200);
+});
+
+test('desktop first visit traps focus and Escape opens a clean personal workspace', async () => {
+  const { context, page } = await open({ viewport: { width: 1366, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    await page.goto(base);
+    const dialog = page.getByRole('dialog', { name: 'Welcome to SmogSync AI' });
+    await dialog.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Start with Delhi Winter Smog Demo');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Configure My Household First');
+    await page.keyboard.press('Tab');
+    await checkAxe(page);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'main-content');
+    await page.goto(base + '/household');
+    await page.getByRole('heading', { name: 'My household', exact: true }).waitFor();
+    const state = await page.evaluate(() => JSON.parse(localStorage.getItem('smogsync_workspace_v1')));
+    assert.equal(state.households.length, 1);
+    assert.deepEqual(state.households[0].activities, []);
+  } finally { await context.close(); }
+});
+
+test('390px navigation restores focus and community/impact tables pass sampled axe rules', async () => {
+  const { context, page } = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    await page.goto(base + '/?autostart=1');
+    await page.getByRole('heading', { name: /New Delhi/ }).waitFor();
+    const opener = page.getByRole('button', { name: 'Open navigation menu' });
+    await opener.focus();
+    await page.keyboard.press('Enter');
+    const drawer = page.getByRole('dialog', { name: 'Mobile navigation' });
+    await drawer.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Close navigation menu');
+    await page.keyboard.press('Escape');
+    await drawer.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Open navigation menu');
+    for (const [path, heading] of [['/community', /CommunitySync Errand/], ['/impact', /ImpactLedger/]]) {
+      await page.goto(base + path);
+      await page.getByRole('heading', { name: heading }).first().waitFor();
+      const width = await page.evaluate(() => [innerWidth, document.documentElement.scrollWidth]);
+      assert.deepEqual(width, [390, 390]);
+      await checkAxe(page);
+    }
+  } finally { await context.close(); }
+});
+
+test('assistant fallback, chart keyboard selector, Hindi state, and offline route chunks', async () => {
+  const { context, page } = await open({ timezoneId: 'America/Los_Angeles' });
+  try {
+    await page.goto(base + '/?autostart=1');
+    const hour = page.getByLabel('Inspect forecast hour');
+    await hour.focus();
+    assert.equal(await hour.evaluate((field) => field === document.activeElement), true);
+    await hour.selectOption('0');
+    await page.getByText('Hour 00:00', { exact: true }).waitFor();
+    await page.goto(base + '/assistant');
+    await page.getByRole('button', { name: 'Explain Plan', exact: true }).click();
+    await page.getByText(/Deterministic Rule-Based Fallback/).waitFor();
+    await page.getByRole('button', { name: 'हिन्दी', exact: true }).first().click();
+    assert.equal(await page.evaluate(() => document.documentElement.lang), 'hi');
+    await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+    await page.reload();
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+    await context.setOffline(true);
+    const response = await page.goto(base + '/routine', { waitUntil: 'domcontentloaded' });
+    assert.equal(response.status(), 200);
+    await page.getByRole('heading', { name: /Baseline vs Proposed Routine/ }).waitFor();
+  } finally { await context.close(); }
+});
+
+test('personal household creates, confirms and restores a low-emission journey without community consent', async () => {
+  const { context, page } = await open({ viewport: { width: 1366, height: 900 } });
+  try {
+    await page.goto(base);
+    await page.getByRole('button', { name: 'Configure My Household First' }).click();
+    await page.getByRole('heading', { name: 'My household', exact: true }).waitFor();
+    await page.locator('#limit-time').fill('30');
+    await page.locator('#limit-exposure').fill('80');
+    await page.locator('#limit-capacity').fill('8');
+    for (const [title, time, km, optional] of [['Existing shop visit', '14:00', '3', false], ['Optional parcel pickup', '18:00', '6', true]]) {
+      await page.getByRole('button', { name: 'Add Routine / Errand' }).click();
+      await page.locator('#new-act-title').fill(title);
+      await page.locator('#new-act-start').fill(time);
+      await page.locator('#new-act-mode').selectOption('petrol_car');
+      await page.locator('#new-act-km').fill(km);
+      await page.locator('#new-act-dest').fill('Fixture Market');
+      await page.locator('#new-venue-id').fill('fixture-market');
+      if (optional) await page.getByLabel('Essential commitment', { exact: true }).uncheck();
+      await page.getByLabel('Allow this errand to be considered for journey combining').check();
+      await page.getByLabel(/I checked the pickup or hand-off/).check();
+      await page.getByRole('button', { name: /^Save Activity to / }).click();
+      await page.getByRole('cell', { name: new RegExp(title) }).first().waitFor();
+    }
+    await page.goto(base);
+    await page.getByRole('button', { name: 'Use Demo Fixture' }).click();
+    await page.goto(base + '/routine');
+    const option = page.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Fixture Market', exact: true }) });
+    await option.getByText(/6 vehicle km estimated avoided/).waitFor();
+    await option.getByRole('button', { name: 'Confirm household alternative' }).click();
+    await option.getByRole('button', { name: 'Undo household confirmation' }).waitFor();
+    await page.reload();
+    await option.getByRole('button', { name: 'Undo household confirmation' }).waitFor();
+    await page.goto(base + '/impact');
+    const distance = page.getByRole('row').filter({ hasText: 'Motorized Vehicle Distance (km)' }).first();
+    assert.equal(await distance.getByRole('cell').nth(3).innerText(), '3 km (-6 km)');
+    const consent = await page.evaluate(() => JSON.parse(localStorage.getItem('smogsync_workspace_v1')).households[0].communityPrefs);
+    assert.equal(consent.voluntaryParticipation, false);
+  } finally { await context.close(); }
+});
+
+test('iOS installation instructions use the same dialog semantics', async () => {
+  const { context, page } = await open({ viewport: { width: 390, height: 844 },
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile Safari/604.1',
+    serviceWorkers: 'block' });
+  try {
+    await page.goto(base + '/?autostart=1');
+    const opener = page.getByRole('button', { name: 'Install on iOS' });
+    await opener.focus();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Install SmogSync AI on iPhone / iPad' });
+    await dialog.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Close installation instructions');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await opener.evaluate((element) => element === document.activeElement), true);
+  } finally { await context.close(); }
+});
+
+test('a delayed location result cannot replace a newer demo selection or another location', async () => {
+  const { context, page } = await open({ timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
+  try {
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    let arrival;
+    const requestArrived = new Promise((resolve) => { arrival = resolve; });
+    await page.route('**/api/air-quality/forecast?*', async (route) => {
+      arrival();
+      await pending;
+      await route.fulfill({ status: 503, json: { error: 'Test provider unavailable' } }).catch(() => {});
+    });
+    await page.goto(base + '/?autostart=1');
+    await page.getByRole('button', { name: 'Refresh Live AirPulse' }).click();
+    await requestArrived;
+    await page.getByRole('button', { name: 'Use Demo Fixture' }).click();
+    release();
+    await page.getByRole('button', { name: 'Refresh Live AirPulse' }).waitFor();
+    await page.getByText('Synthetic Demo Fixture', { exact: false }).first().waitFor();
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('smogsync_workspace_v1')).forecastSelection.kind);
+    assert.equal(saved, 'demo');
+  } finally { await context.close(); }
+});
+
+test('Delhi time is shown from a Los Angeles browser and a failed different city remains unavailable', async () => {
+  const { context, page } = await open({ timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
+  try {
+    const now = new Date('2026-11-29T04:35:00Z');
+    await page.clock.setFixedTime(now);
+    const b = { id: 'b', name: 'Fixture City B', country: 'India', latitude: 19.07, longitude: 72.87, timezone: 'Asia/Kolkata' };
+    const a = { ...b, id: 'a', name: 'Fixture City A', latitude: 28.61, longitude: 77.21 };
+    await page.route('**/api/air-quality/geocode?*', (route) => {
+      const query = new URL(route.request().url()).searchParams.get('q');
+      return route.fulfill({ json: { locations: [query === b.name ? b : a], cached: false } });
+    });
+    await page.route('**/api/air-quality/forecast?*', async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (query.get('name') === b.name) {
+        return route.fulfill({ status: 503, json: { error: 'Fixture provider is unavailable', code: 'UPSTREAM_UNAVAILABLE' } });
+      }
+      const start = Date.parse('2026-11-28T18:30:00Z');
+      return route.fulfill({ json: {
+        location: { id: 'a', name: 'Fixture City A', country: 'India', latitude: Number(query.get('lat')),
+          longitude: Number(query.get('lon')), timezone: 'Asia/Kolkata' },
+        dataState: 'live', source: 'Controlled browser forecast', attribution: 'Test fixture',
+        forecastTimestamp: '2026-11-29T00:00', retrievedAt: now.toISOString(), isStale: false, notice: 'Test fixture',
+        hourly: Array.from({ length: 24 }, (_, i) => ({
+          timestamp: `2026-11-29T${String(i).padStart(2, '0')}:00`, epochMs: start + i * 3_600_000,
+          hourOfDay: i, dayOffset: 0, pm25: 100 + i, pm10: 140, usAqi: 120,
+        })),
+      } });
+    });
+    await page.goto(base + '/?autostart=1');
+    await page.getByRole('searchbox').fill(a.name);
+    await page.getByRole('button', { name: /Fixture City A/ }).click();
+    await page.getByRole('heading', { name: /Fixture City A/ }).waitFor();
+    const reading = page.getByRole('region', { name: 'Key environmental and plan indicators' });
+    await reading.getByText(/^110(?:\s*µg\/m³)?$/).first().waitFor();
+    await page.reload();
+    await page.getByRole('heading', { name: /Fixture City A/ }).waitFor();
+    await page.getByRole('searchbox').fill('Fixture City B');
+    await page.getByRole('button', { name: /Fixture City B/ }).click();
+    await page.getByText('Fixture provider is unavailable', { exact: true }).first().waitFor();
+    await page.getByRole('heading', { name: /Fixture City B/ }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: /Fixture City A/ }).count(), 0);
+  } finally { await context.close(); }
+});
+
+test('first-time evaluator can confirm, reconcile, export, and reload the synthetic community plan', async () => {
+  const { context, page } = await open({ viewport: { width: 1366, height: 900 } });
+  try {
+    const nav = page.getByRole('navigation', { name: 'Modules', exact: true });
+    await page.goto(base);
+    await page.getByRole('button', { name: 'Start with Delhi Winter Smog Demo' }).click();
+    await page.getByRole('heading', { name: /New Delhi/ }).waitFor();
+    await page.getByText('Synthetic Demo Fixture', { exact: true }).first().waitFor();
+
+    await nav.getByRole('button', { name: 'My Household', exact: true }).click();
+    await page.getByRole('heading', { name: /Household A-101/ }).waitFor();
+    await nav.getByRole('button', { name: 'Smart Routine', exact: true }).click();
+    await page.getByRole('button', { name: 'Accept Shift', exact: true }).first().waitFor();
+    await page.getByRole('heading', { name: /Office Commute/ }).waitFor();
+
+    await nav.getByRole('button', { name: 'CommunitySync', exact: true }).click();
+    const market = page.getByRole('article').filter({
+      has: page.getByRole('heading', { name: 'Sector 14 Fresh Market', exact: true }),
+    });
+    await market.getByText('FairAir Passed', { exact: true }).waitFor();
+    await market.getByText('Fulfilled Errands (3)', { exact: true }).waitFor();
+    await market.getByRole('button', { name: 'Record Local Attestation' }).click();
+    const confirmation = market.getByRole('button', { name: 'Confirmed Locally', exact: true });
+    await confirmation.waitFor();
+    assert.equal(await confirmation.getAttribute('aria-pressed'), 'true');
+
+    await nav.getByRole('button', { name: 'ImpactLedger', exact: true }).click();
+    const distance = page.getByRole('row').filter({ hasText: 'Motorized Vehicle Distance (km)' }).first();
+    assert.match(await distance.getByRole('cell').nth(3).innerText(), /12\.8 km/);
+
+    await nav.getByRole('button', { name: 'IndoorShield', exact: true }).click();
+    await page.getByRole('heading', { name: /IndoorShield/ }).last().waitFor();
+    await page.getByRole('heading', { name: /Incense|Dhoop/i }).first().waitFor();
+    await nav.getByRole('button', { name: 'SyncMind AI', exact: true }).click();
+    await page.getByRole('button', { name: 'Explain Plan', exact: true }).click();
+    await page.getByText(/Deterministic Rule-Based Fallback/).waitFor();
+    await page.getByText(/locally confirmed distance avoided is 12\.8 km/i).waitFor();
+
+    await nav.getByRole('button', { name: 'ImpactLedger', exact: true }).click();
+    await distance.waitFor();
+    page.once('dialog', (dialog) => { void dialog.accept(); });
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Export JSON Report', exact: true }).click(),
+    ]);
+    const path = await download.path();
+    const { readFile } = await import('node:fs/promises');
+    const report = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(report.impactLedger.confirmed.distanceDifferenceKm, 12.8);
+    assert.equal(report.impactLedger.confirmed.tripsAvoided, 2);
+    assert.equal(report.airQualityMeta.dataState, 'demo');
+    await page.reload();
+    assert.match(await distance.getByRole('cell').nth(3).innerText(), /12\.8 km/);
+    await nav.getByRole('button', { name: 'CommunitySync', exact: true }).click();
+    await confirmation.waitFor();
+  } finally { await context.close(); }
+});

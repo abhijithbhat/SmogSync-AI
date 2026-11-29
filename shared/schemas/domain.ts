@@ -1,3 +1,4 @@
+import { validTimeZone } from '../forecastTime';
 import { z } from 'zod';
 
 export const MAX_HOUSEHOLDS = 20;
@@ -40,6 +41,7 @@ export const CookingFuelSchema = z.enum([
   'lpg_png',
   'electric_induction',
   'biomass_other',
+  'unspecified',
 ]);
 export type CookingFuel = z.infer<typeof CookingFuelSchema>;
 
@@ -50,12 +52,13 @@ export const GeoLocationSchema = z.object({
   country: z.string().min(1).max(80),
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
-  timezone: z.string().min(1).max(80),
+  timezone: z.string().min(1).max(80).refine(validTimeZone, 'Use a valid IANA time zone.'),
 });
 export type GeoLocation = z.infer<typeof GeoLocationSchema>;
 
 export const HourlyForecastPointSchema = z.object({
   timestamp: z.string().min(1),
+  epochMs: z.number().int().optional(),
   hourOfDay: z.number().int().min(0).max(23),
   dayOffset: z.number().int().min(0).max(3).default(0),
   pm25: z.number().min(0).max(2500).nullable(),
@@ -73,10 +76,11 @@ export const AirQualitySnapshotSchema = z.object({
   source: z.string(),
   attribution: z.string(),
   forecastTimestamp: z.string(),
+  referenceTimestamp: z.string().optional(),
   retrievedAt: z.string(),
   isStale: z.boolean(),
   notice: z.string(),
-  hourly: z.array(HourlyForecastPointSchema),
+  hourly: z.array(HourlyForecastPointSchema).max(50),
 });
 export type AirQualitySnapshot = z.infer<typeof AirQualitySnapshotSchema>;
 
@@ -112,16 +116,20 @@ export const ActivityItemSchema = z.object({
   startMinute: z.number().int().min(0).max(1439),
   durationMinutes: z.number().int().min(5).max(480),
   windowStartMinute: z.number().int().min(0).max(1439),
-  windowEndMinute: z.number().int().min(0).max(1439),
+  windowEndMinute: z.number().int().min(0).max(1919),
   travelBufferMinutes: z.number().int().min(0).max(120),
   transportMode: TransportModeSchema,
   roundTripKm: z.number().min(0).max(200).nullable(),
   destinationId: z.string().max(64).nullable(),
   destinationLabel: z.string().max(100),
   errandCompatible: z.boolean(),
+  journeyId: z.string().trim().min(1).max(64).optional(),
+  handoffVerified: z.boolean().optional(),
   loadUnits: z.number().int().min(0).max(10),
   isExertionOutdoor: z.boolean(),
-});
+}).refine((activity) => activity.windowEndMinute > activity.windowStartMinute &&
+  (activity.isFixed || activity.windowEndMinute - activity.windowStartMinute >= activity.durationMinutes),
+  { path: ['windowEndMinute'], message: 'The allowed activity window must fit the duration.' });
 export type ActivityItem = z.infer<typeof ActivityItemSchema>;
 
 export const HouseholdProfileSchema = z.object({
@@ -171,6 +179,8 @@ export interface RoutineDecisionTrace {
   rejectedAlternativesCount: number;
   exertionAdvisory: string | null;
   userDecision: UserDecisionState;
+  revision?: string;
+  confirmationBlocked?: boolean;
 }
 
 export const FairAirViolationCodeSchema = z.enum([
@@ -184,6 +194,8 @@ export const FairAirViolationCodeSchema = z.enum([
   'NO_DISTANCE_SAVING',
   'ESSENTIAL_ERRAND_UNFULFILLED',
   'DUPLICATE_ASSIGNMENT',
+  'HANDOFF_UNVERIFIED',
+  'SCHEDULE_CONFLICT',
 ]);
 export type FairAirViolationCode = z.infer<typeof FairAirViolationCodeSchema>;
 
@@ -242,6 +254,12 @@ export interface ConsolidationProposal {
   carrierTransportMode: TransportMode;
   includedErrands: ConsolidationIncludedErrand[];
   scheduledStartMinute: number;
+  scheduledEndMinute: number;
+  carrierOutdoorMinutes: number;
+  carrierExposureUgH: number | null;
+  tailpipeCo2SavedKg: number | null;
+  revision: string;
+  scope: 'community' | 'household';
   baselineTotalKm: number | null;
   proposedTotalKm: number | null;
   kmSaved: number | null;
@@ -302,16 +320,56 @@ export interface ImpactLedgerReport {
   missingForecastActivitiesCount: number;
 }
 
+export const ForecastSelectionSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('demo'), scenarioId: z.string().max(64) }),
+  z.object({ kind: z.literal('live'), location: GeoLocationSchema }),
+  z.object({ kind: z.literal('personal') }),
+]);
+
+const DecisionRecordSchema = z.record(z.string().max(160), UserDecisionStateSchema)
+  .refine((record) => Object.keys(record).length <= 1000, 'Too many routine decision records.');
+const ConfirmationRecordSchema = z.record(z.string().max(160), ProposalConfirmationStateSchema)
+  .refine((record) => Object.keys(record).length <= 400, 'Too many journey confirmation records.');
+
+function validHouseholdEntries(households: HouseholdProfile[]): boolean {
+  const householdIds = new Set<string>();
+  const activityIds = new Set<string>();
+  for (const household of households) {
+    if (householdIds.has(household.id)) return false;
+    householdIds.add(household.id);
+    const journeys = new Map<string, ActivityItem>();
+    for (const activity of household.activities) {
+      if (activity.householdId !== household.id || activityIds.has(activity.id)) return false;
+      activityIds.add(activity.id);
+      if (!activity.journeyId) continue;
+      const shared = journeys.get(activity.journeyId);
+      if (shared && (shared.transportMode !== activity.transportMode || shared.roundTripKm !== activity.roundTripKm)) return false;
+      journeys.set(activity.journeyId, activity);
+    }
+  }
+  return true;
+}
+
+const WorkspaceHouseholdsSchema = z.array(HouseholdProfileSchema).min(1).max(MAX_HOUSEHOLDS)
+  .refine(validHouseholdEntries, 'Household and activity IDs must be unique, activities must belong to their household, and linked journeys must agree on mode and distance.');
+
 export const SavedPlanRecordSchema = z.object({
   id: z.string().min(1).max(64),
   name: z.string().min(1).max(80),
   createdAt: z.string(),
   scenarioLabel: z.string().max(100),
   city: z.string().max(80),
-  households: z.array(HouseholdProfileSchema).max(MAX_HOUSEHOLDS),
-  routineDecisions: z.record(z.string(), UserDecisionStateSchema),
-  proposalConfirmations: z.record(z.string(), ProposalConfirmationStateSchema),
-});
+  activeHouseholdId: z.string().max(64).optional(),
+  forecastSelection: ForecastSelectionSchema.optional(),
+  forecast: AirQualitySnapshotSchema.optional(),
+  methodology: z.string().max(80).optional(),
+  plannedAt: z.number().int().min(0).max(8.64e15).optional(),
+  forecastRevision: z.string().max(80).optional(),
+  households: WorkspaceHouseholdsSchema,
+  routineDecisions: DecisionRecordSchema,
+  proposalConfirmations: ConfirmationRecordSchema,
+}).refine((record) => !record.activeHouseholdId || record.households.some((household) => household.id === record.activeHouseholdId),
+  { path: ['activeHouseholdId'], message: 'The saved active household must exist.' });
 export type SavedPlanRecord = z.infer<typeof SavedPlanRecordSchema>;
 
 export const WorkspaceStateV1Schema = z.object({
@@ -320,23 +378,32 @@ export const WorkspaceStateV1Schema = z.object({
   language: z.enum(['en', 'hi']),
   onboardingCompleted: z.boolean(),
   activeScenarioId: z.string().min(1).max(64),
+  forecastSelection: ForecastSelectionSchema.optional(),
   activeHouseholdId: z.string().min(1).max(64),
-  households: z.array(HouseholdProfileSchema).min(1).max(MAX_HOUSEHOLDS),
-  routineDecisions: z.record(z.string(), UserDecisionStateSchema),
-  proposalConfirmations: z.record(z.string(), ProposalConfirmationStateSchema),
+  households: WorkspaceHouseholdsSchema,
+  routineDecisions: DecisionRecordSchema,
+  proposalConfirmations: ConfirmationRecordSchema,
   savedPlans: z.array(SavedPlanRecordSchema).max(12),
-});
+}).refine((workspace) => workspace.households.some((household) => household.id === workspace.activeHouseholdId),
+  { path: ['activeHouseholdId'], message: 'The active household must exist.' })
+  .refine((workspace) => new Set(workspace.savedPlans.map((plan) => plan.id)).size === workspace.savedPlans.length,
+    { path: ['savedPlans'], message: 'Saved plan identifiers must be unique.' });
 export type WorkspaceStateV1 = z.infer<typeof WorkspaceStateV1Schema>;
+
+export const SYNCMIND_LIMITS = {
+  note: 1200, question: 600, patchSummary: 400, activityUpdates: 8, answer: 2400,
+  routines: 25, communities: 20, violationCodes: 10, approvedIndoorIds: 15,
+} as const;
 
 // SyncMind API schemas
 export const ExtractConstraintsRequestSchema = z.object({
-  text: z.string().trim().min(5).max(1200),
+  text: z.string().trim().min(5).max(SYNCMIND_LIMITS.note),
   currentCity: z.string().max(80).optional(),
 });
 export type ExtractConstraintsRequest = z.infer<typeof ExtractConstraintsRequestSchema>;
 
 export const ExtractedConstraintPatchSchema = z.object({
-  summary: z.string().max(400),
+  summary: z.string().max(SYNCMIND_LIMITS.patchSummary),
   budgetCategory: BudgetCategorySchema.nullable(),
   hasHepaPurifier: z.boolean().nullable(),
   usesIncenseOrDhoop: z.boolean().nullable(),
@@ -351,13 +418,13 @@ export const ExtractedConstraintPatchSchema = z.object({
       windowEndMinute: z.number().int().min(0).max(1439).nullable(),
       transportMode: TransportModeSchema.nullable(),
     }),
-  ).max(8),
+  ).max(SYNCMIND_LIMITS.activityUpdates),
   warnings: z.array(z.string().max(240)).max(6),
 });
 export type ExtractedConstraintPatch = z.infer<typeof ExtractedConstraintPatchSchema>;
 
 export const ExplainPlanRequestSchema = z.object({
-  question: z.string().trim().min(3).max(600),
+  question: z.string().trim().min(3).max(SYNCMIND_LIMITS.question),
   language: z.enum(['en', 'hi']).default('en'),
   planContext: z.object({
     city: z.string().max(80),
@@ -373,18 +440,19 @@ export const ExplainPlanRequestSchema = z.object({
         exposureDeltaUgH: z.number().nullable(),
         reason: z.string().max(300),
       }),
-    ).max(25),
+    ).max(SYNCMIND_LIMITS.routines),
     communitySummaries: z.array(
       z.object({
         destinationLabel: z.string().max(100),
         status: z.string().max(40),
         kmSaved: z.number().nullable(),
         tripsAvoided: z.number().int(),
-        violationCodes: z.array(FairAirViolationCodeSchema).max(10),
+        violationCodes: z.array(FairAirViolationCodeSchema).max(SYNCMIND_LIMITS.violationCodes),
         rationale: z.string().max(320),
       }),
-    ).max(20),
-    approvedIndoorIds: z.array(z.string().max(40)).max(15),
+    ).max(SYNCMIND_LIMITS.communities),
+    approvedIndoorIds: z.array(z.string().max(40)).max(SYNCMIND_LIMITS.approvedIndoorIds),
+    omittedCount: z.number().int().min(0).max(5000).optional(),
     potentialKmSaved: z.number(),
     confirmedKmSaved: z.number(),
   }),
@@ -394,7 +462,7 @@ export type ExplainPlanRequest = z.infer<typeof ExplainPlanRequestSchema>;
 export const ExplainPlanResponseSchema = z.object({
   mode: z.enum(['gemini', 'deterministic_fallback']),
   modelUsed: z.string().nullable(),
-  answer: z.string().max(2400),
+  answer: z.string().max(SYNCMIND_LIMITS.answer),
   referencedIndoorIds: z.array(z.string().max(40)).max(8),
   assumptionsAndLimits: z.array(z.string().max(280)).max(6),
   fallbackReason: z.string().max(240).nullable(),

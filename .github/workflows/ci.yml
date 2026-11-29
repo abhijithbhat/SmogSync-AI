@@ -6,50 +6,40 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies using lockfile
-        run: npm ci
-
-      - name: Type check (strict TypeScript)
-        run: npm run lint
-
-      - name: Run unit, property-based, and integration tests
-        run: npm test
-
-      - name: Run deterministic optimisation benchmark
-        run: npm run bench
-
-      - name: Build production bundle
-        run: npm run build
-
-      - name: Verify no secret-like patterns in client dist bundle
-        run: |
-          if grep -rnE "AIza[0-9A-Za-z_-]{35}|GEMINI_API_KEY" dist/; then
-            echo "ERROR: Potential credential pattern found in production client bundle!"
-            exit 1
-          fi
-          echo "Client bundle secret scan passed."
-
-      - name: Dependency vulnerability report (non-blocking audit summary)
-        run: npm audit --audit-level=high || true
-
-      - name: Verify repository source size stays under 5 MB target (10 MB hard limit)
-        run: |
-          SIZE_KB=$(du -sk --exclude=.git --exclude=node_modules --exclude=dist --exclude=.playwright-cli . | cut -f1)
-          echo "Tracked source size: ${SIZE_KB} KB"
-          if [ "$SIZE_KB" -gt 5120 ]; then
-            echo "ERROR: Source size exceeds 5 MB target (${SIZE_KB} KB)"
-            exit 1
-          fi
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run test
+      - name: Measure critical planning coverage
+        run: bun run coverage
+      - run: bun run bench
+      - run: bun run build
+      - run: bun run verify:artifacts
+      - run: node node_modules/playwright-core/cli.js install --with-deps chromium
+      - run: bun run test:browser
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - run: bun audit
