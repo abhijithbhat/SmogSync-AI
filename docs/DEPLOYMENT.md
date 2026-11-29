@@ -30,7 +30,7 @@ Use an eligible hosting account. Check the account eligibility, plan terms and f
 
 ### Environment
 
-- **External AI.** `EXTERNAL_AI_PROCESSING` can be omitted or set to `disabled`. The current application always uses deterministic processing and ignores other enablement values. No provider key is needed.
+- **External AI.** `EXTERNAL_AI_PROCESSING` can be omitted or set to `disabled`. The server uses deterministic processing and ignores other enablement values. SyncMind Edge runs on the user’s device. No provider key is needed.
 - **Origins.** Leave `ALLOWED_ORIGIN` unset for a same-origin release. Optional separated services can supply an explicit comma-separated HTTP(S) origin list.
 - **Standalone binding.** `HOST` defaults to `0.0.0.0` and `PORT` to `3000`. For local checks use loopback. `bun run start` sets `NODE_ENV=production`. Vercel manages its serverless runtime and binding.
 - **Injected adapter tests.** `GEMINI_MODEL` can select a model identifier for separately injected tests. It has no effect on public deterministic processing.
@@ -46,8 +46,8 @@ Run locally first. Repeat against the public URL after authorised deployment.
 
 To verify Vercel routing locally, run `vercel build --prod` with the Vite and Node settings above. In `.vercel/output`, confirm `config.json` routes multi-segment API paths to `/api/index` and the compiled Node entry point in `functions/api/index.func` loads without a TypeScript loader. Standalone tests alone do not exercise this artifact.
 
-## GenAI release gate
+## On-device generation
 
-The browser currently performs constraint extraction and plan explanations with deterministic rules. The Express application supports an injected `SyncMindProvider` with structured extraction and bounded explanation. Tests use provider doubles for approved IDs, output validation, deterministic rendering, concurrency, cancellation, and fallback. Live generation, service access, cost, region and provider terms remain unverified. The current Gemini Developer API terms include an 18+ operator requirement and restrictions on clients aimed at or likely to be accessed by minors. Resolve operator, audience, region, handling and consent requirements before considering any external processing. [Gemini API terms](https://aistudio.google.com/docs/terms)
+Deploy the generated static `dist/edge` files alongside the app. Only the dedicated model worker has WebAssembly compilation and access to the two model asset hosts in its CSP. The document retains its original policy. The app-shell service worker excludes Edge assets. A fresh activation requires network access. An already loaded model can generate offline until the user unloads it or leaves SyncMind.
 
-A future evaluation could use a locally installed open-weight model on an authorised machine, or browser inference with a compatible WebGPU runtime. Check the model licence, age terms, hardware, download size, retention and device-only data flow. Keep deterministic feasibility and impact calculations authoritative and validate any model-selected explanation IDs before rendering. These alternatives are evaluation options. [Transformers.js WebGPU documentation](https://huggingface.co/docs/transformers.js/main/en/guides/webgpu)
+Use the opt-in real-model smoke in the testing guide against the production HTTPS origin. It validates an actual graph load, generated answers online and offline, and request counts during generation. The cloud adapter remains disabled. [Testing](TESTING.md)

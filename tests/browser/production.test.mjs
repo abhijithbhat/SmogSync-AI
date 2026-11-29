@@ -523,3 +523,113 @@ test('first-time evaluator can confirm, reconcile, export, and reload the synthe
     await confirmation.waitFor();
   } finally { await context.close(); }
 });
+
+async function mockEdge(page) {
+  await page.addInitScript(() => {
+    const NativeWorker = window.Worker;
+    window.edgeMessages = [];
+    window.Worker = class extends EventTarget {
+      constructor(url, options) {
+        super();
+        if (url !== '/edge/worker.js') return new NativeWorker(url, options);
+        window.edgeWorker = this;
+      }
+      postMessage(data) { window.edgeMessages.push(data); }
+      terminate() { this.terminated = true; }
+    };
+  });
+}
+
+test('Edge requires consent, reports progress, cancels the download and ignores late messages', async () => {
+  const { context, page } = await open();
+  try {
+    await mockEdge(page);
+    await page.goto(base + '/assistant?autostart=1');
+    const panel = page.getByRole('region', { name: 'SyncMind Edge' });
+    assert.deepEqual(await page.evaluate(() => window.edgeMessages), []);
+    await panel.getByRole('button', { name: 'Load on-device model' }).click();
+    assert.deepEqual(await page.evaluate(() => window.edgeMessages), [{ type: 'load', cpuOnly: false }]);
+    await page.evaluate(() => window.edgeWorker.onmessage({ data: { type: 'progress', loaded: 10, total: 100 } }));
+    assert.equal(await panel.getByRole('progressbar').getAttribute('value'), '10');
+    await panel.getByRole('button', { name: 'Cancel' }).click();
+    await page.evaluate(() => window.edgeWorker.onmessage({ data: { type: 'ready', device: 'webgpu' } }));
+    assert(await page.evaluate(() => window.edgeWorker.terminated));
+    await panel.getByText(/^Cancelled/).waitFor();
+    assert.equal(await panel.getByText(/^Model ready/).count(), 0);
+    await panel.getByRole('button', { name: 'Load on-device model' }).click();
+    await page.evaluate(() => window.edgeWorker.onmessage({ data: { type: 'failed' } }));
+    await panel.getByText(/could not complete/).waitFor();
+    await page.getByRole('button', { name: 'Explain Plan', exact: true }).click();
+    await page.getByText(/Deterministic Rule-Based Fallback/).waitFor();
+  } finally { await context.close(); }
+});
+
+test('Edge rechecks results, ignores stale answers and handles inference timeout with local rules', async () => {
+  const { context, page } = await open();
+  try {
+    await mockEdge(page);
+    const requests = [];
+    context.on('request', r => requests.push(r));
+    await page.goto(base + '/assistant?autostart=1');
+    const panel = page.getByRole('region', { name: 'SyncMind Edge' });
+    await panel.getByRole('button', { name: 'Load on-device model' }).click();
+    const ready = () => page.evaluate(() => window.edgeWorker.onmessage({ data: { type: 'ready', device: 'wasm' } }));
+    const respond = text => page.evaluate(value => window.edgeWorker.onmessage({ data: { type: 'result', text: value } }), text);
+    await ready();
+    const question = page.getByLabel('Ask SyncMind about your active plan');
+    await question.fill('Which indoor step fits private-example-8324?');
+    const generate = panel.getByRole('button', { name: 'Generate on device' });
+    await generate.click();
+    const message = await page.evaluate(() => window.edgeMessages.at(-1));
+    assert.deepEqual(Object.keys(message).sort(), ['facts', 'question', 'type']);
+    assert(message.facts.flat().every(s => typeof s === 'string' && !s.includes('private-example')));
+    await respond(message.facts[0][0]);
+    await panel.getByText(/^Generated on device/).waitFor();
+    await generate.click();
+    await question.fill('What distance is confirmed?');
+    await respond(message.facts[0][0]);
+    await panel.getByText(/question or plan changed/).waitFor();
+    assert.equal(await panel.getByText(/^Generated on device/).count(), 0);
+    await generate.click();
+    await respond('A purifier will improve neighbourhood AQI by 75%.');
+    await page.getByText(/Deterministic Rule-Based Fallback/).waitFor();
+    assert.equal(await page.getByText(/75%/).count(), 0);
+    assert(requests.every(r => new URL(r.url()).origin === base && !r.url().includes('private-example') && !r.postData()));
+    await panel.getByRole('button', { name: 'Load on-device model' }).click();
+    await ready();
+    await page.clock.install();
+    await generate.click();
+    await page.clock.fastForward(46_000);
+    await panel.getByText(/Generation timed out/).waitFor();
+    assert(await page.evaluate(() => window.edgeWorker.terminated));
+  } finally { await context.close(); }
+});
+
+test('cold offline and unsupported browsers can still explain plans without starting a worker', async () => {
+  for (const unsupported of [false, true]) {
+    const { context, page } = await open();
+    try {
+      if (unsupported) await page.addInitScript(() => { window.Worker = undefined; });
+      await page.goto(base + '/assistant?autostart=1');
+      const panel = page.getByRole('region', { name: 'SyncMind Edge' });
+      await panel.waitFor();
+      if (!unsupported) await context.setOffline(true);
+      await panel.getByRole('button', { name: 'Load on-device model' }).click();
+      await panel.getByText(unsupported ? /lacks secure worker/ : /offline/).waitFor();
+      await page.getByRole('button', { name: 'Explain Plan', exact: true }).click();
+      await page.getByText(/Deterministic Rule-Based Fallback/).waitFor();
+    } finally { await context.close(); }
+  }
+});
+
+test('Edge has a worker-only fetch and Wasm policy and stays outside the offline app shell', async () => {
+  const main = (await fetch(base + '/assistant')).headers.get('content-security-policy');
+  const worker = await fetch(base + '/edge/worker.js');
+  const policy = worker.headers.get('content-security-policy');
+  assert(!main.includes('huggingface') && !main.includes('wasm-unsafe-eval'));
+  assert(policy.includes("'wasm-unsafe-eval'") && !policy.includes("'unsafe-eval'") && !policy.includes('*'));
+  assert.match(policy, /connect-src 'self' https:\/\/huggingface\.co https:\/\/us\.aws\.cdn\.hf\.co;/);
+  const vercel = JSON.parse(await import('node:fs/promises').then(fs => fs.readFile('vercel.json', 'utf8')));
+  assert.equal(vercel.headers.find(rule => rule.source === '/edge/worker.js').headers[0].value, policy);
+  assert(!(await (await fetch(base + '/sw.js')).text()).includes('edge/runtime'));
+});

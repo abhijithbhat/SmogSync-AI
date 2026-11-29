@@ -34,12 +34,14 @@ function isSameOriginRequest(origin: string, req: Request): boolean {
 
 export const CONTENT_SECURITY_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 
+export const EDGE_WORKER_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://huggingface.co https://us.aws.cdn.hf.co; worker-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 export function securityHeadersMiddleware(allowedOrigins: readonly string[] = [], production = false) {
   const allowlist = new Set(allowedOrigins.filter((origin) => origin !== '*' && !origin.includes('*')));
 
   return (req: Request, res: Response, next: NextFunction): void => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (production) res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+    if (production) res.setHeader('Content-Security-Policy', req.path === '/edge/worker.js' ? EDGE_WORKER_POLICY : CONTENT_SECURITY_POLICY);
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');

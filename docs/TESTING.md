@@ -27,4 +27,15 @@ bun run test:browser
 
 On a machine with local Chrome, set CHROME_PATH to its executable and omit the browser download. The production harness opens a loopback server on port 43179 by default. Override SMOGSYNC_TEST_PORT if another process owns that port. CI uses Playwright's pinned Chromium on Linux.
 
-Browser cases cover HTTP routing, keyboard focus and dialog handling, sampled axe rules at 390 px, a household confirmation round trip, fallback, offline navigation and location request ordering. Integration tests mock both providers. One normal live forecast can be checked separately after starting the production app. Public host routing and live GenAI are excluded from local verification.
+Browser cases cover HTTP routing, keyboard focus and dialog handling, sampled axe rules at 390 px, a household confirmation round trip, fallback, offline navigation and location request ordering. Integration tests mock both providers. One normal live forecast can be checked separately after starting the production app. Public host routing requires a separate deployment smoke.
+
+## Real browser model smoke
+
+After building and starting the production server, run the following with a supported Chrome installation. This optional smoke uses a fresh synthetic workspace and downloads the real model. Each run uses a new browser profile.
+
+```sh
+CHROME_PATH="/path/to/chrome" EDGE_BASE_URL=http://127.0.0.1:3000 node tests/benchmark/syncmind-edge.mjs
+CHROME_PATH="/path/to/chrome" EDGE_CPU=1 EDGE_BASE_URL=https://smogsync.vercel.app node tests/benchmark/syncmind-edge.mjs
+```
+
+The smoke records the browser, selected graph, activation-to-ready time, displayed model output, cited evidence and latency. It checks an online and an offline generation, verifies the worker fetched the public graph and asserts that generation adds zero requests. CI uses worker doubles to cover cancellation, timeouts, init failure, unsupported devices, stale or invalid output, cold offline use and the deterministic fallback without relying on external model availability.

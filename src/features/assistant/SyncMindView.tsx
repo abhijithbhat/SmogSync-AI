@@ -4,6 +4,8 @@ import { SYNCMIND_LIMITS, type ExplainPlanResponse } from '../../../shared/schem
 import { useAppContext } from '../../app/AppContext';
 import { INDOOR_RECOMMENDATION_CATALOGUE } from '../../data/evidence/indoorCatalogue';
 import { explainPlanDeterministically } from '../../../shared/syncMindFallback';
+import { buildEdgeFacts } from './edge/grounding';
+import { SyncMindEdge } from './edge/SyncMindEdge';
 
 const SUGGESTED_PROMPTS = [
   'Why were some community errand proposals rejected by FairAir?',
@@ -17,6 +19,7 @@ export const SyncMindView: React.FC = () => {
     workspace,
     airQuality,
     environment,
+    activeHousehold,
     activeRoutineTraces,
     effectivePlan,
     indoorRecommendations,
@@ -27,6 +30,19 @@ export const SyncMindView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [response, setResponse] = useState<ExplainPlanResponse | null>(null);
+
+  const appliedChanges = new Map(effectivePlan.potential.activities.map(({ original, revision }) => [original.id, revision]));
+  const routines = activeRoutineTraces.filter((trace) => trace.status !== 'rescheduled' ||
+    (trace.userDecision !== 'rejected' && !trace.confirmationBlocked && appliedChanges.get(trace.activityId) === trace.revision));
+  const proposals = effectivePlan.proposals.filter((proposal) => proposal.localConfirmation !== 'declined');
+  const approved = [...new Set(indoorRecommendations.map((rec) => rec.id))];
+
+  const householdRejections = proposals.filter(p => p.scope === 'community' && p.status === 'rejected_fairness' &&
+    (p.carrierHouseholdId === workspace.activeHouseholdId || p.includedErrands.some(e => e.householdId === workspace.activeHouseholdId)));
+  const equipment = activeHousehold.equipment;
+  const edgeIndoorIds = approved.filter(id => (id !== 'IAQ-003' || equipment.hasDampMop) &&
+    (id !== 'IAQ-001' || equipment.usesIncenseOrDhoop));
+  const edgeFacts = buildEdgeFacts(routines, householdRejections.flatMap(p => p.fairness.violations.map(v => v.code)), edgeIndoorIds, impactLedger);
 
   const handleAsk = async (promptText?: string) => {
     if (loading) return;
@@ -41,11 +57,6 @@ export const SyncMindView: React.FC = () => {
     setError(null);
     try {
       const currentPoint = environment.current;
-      const appliedChanges = new Map(effectivePlan.potential.activities.map(({ original, revision }) => [original.id, revision]));
-      const routines = activeRoutineTraces.filter((trace) => trace.status !== 'rescheduled' ||
-        (trace.userDecision !== 'rejected' && !trace.confirmationBlocked && appliedChanges.get(trace.activityId) === trace.revision));
-      const proposals = effectivePlan.proposals.filter((proposal) => proposal.localConfirmation !== 'declined');
-      const approved = [...new Set(indoorRecommendations.map((rec) => rec.id))];
       const selectedProposals = proposals.slice(0, SYNCMIND_LIMITS.communities);
       const omittedCount = Math.max(0, routines.length - SYNCMIND_LIMITS.routines) +
         (proposals.length - selectedProposals.length) + Math.max(0, approved.length - SYNCMIND_LIMITS.approvedIndoorIds) +
@@ -93,16 +104,12 @@ export const SyncMindView: React.FC = () => {
     <div className="space-y-8">
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div>
-          <p className="text-xs text-[#52625F]">
-            Structured GenAI Explanation Layer · Strictly Bounded to Validated Deterministic Plan
-            Outputs
-          </p>
           <h2 className="mt-1 text-xl font-semibold text-[#103B36]">
             SyncMind Contextual Assistant
           </h2>
           <p className="mt-1.5 text-xs text-[#52625F] leading-relaxed">
             Ask why a routine moved, why FairAir rejected a community proposal, or which approved
-            IndoorShield actions fit your budget. Your browser uses a bounded plan summary and local rules. External AI processing is disabled.
+            IndoorShield actions fit your budget. Explain Plan uses local rules. For on-device generation, load SyncMind Edge below.
           </p>
         </div>
 
@@ -164,6 +171,8 @@ export const SyncMindView: React.FC = () => {
         )}
       </section>
 
+      <SyncMindEdge question={question} facts={edgeFacts} language={workspace.language} dataState={airQuality.dataState}
+        onFallback={() => void handleAsk()} />
       {/* Response Panel */}
       {response && (
         <section

@@ -30,3 +30,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Browser inference distribution copied from frozen npm packages at build time
+public/edge/runtime-*/
